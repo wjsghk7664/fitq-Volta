@@ -80,13 +80,13 @@ def a8_matmul_hilo(
     from fitq.convert.runtime.compat import mm_f32
 
     if w_lo is not None:
-        if a.is_cuda and w_hi.dtype == torch.bfloat16:
-            a2 = a.reshape(-1, a.shape[-1]).to(torch.bfloat16)
+        if a.is_cuda and w_hi.dtype in (torch.bfloat16, torch.float16):
+            a2 = a.reshape(-1, a.shape[-1]).to(w_hi.dtype)
             y2 = mm_f32(a2, w_hi.T) + mm_f32(a2, w_lo.T)
             return y2.reshape(*a.shape[:-1], w_hi.shape[0]) * scale
         return (F.linear(a, w_hi.float()) + F.linear(a, w_lo.float())) * scale
-    if a.is_cuda and w_hi.dtype == torch.bfloat16:
-        a2 = a.reshape(-1, a.shape[-1]).to(torch.bfloat16)
+    if a.is_cuda and w_hi.dtype in (torch.bfloat16, torch.float16):
+        a2 = a.reshape(-1, a.shape[-1]).to(w_hi.dtype)
         y2 = mm_f32(a2, w_hi.T)
         return y2.reshape(*a.shape[:-1], w_hi.shape[0]) * scale
     return F.linear(a.to(w_hi.dtype), w_hi).float() * scale

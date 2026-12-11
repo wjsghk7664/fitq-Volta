@@ -44,7 +44,9 @@ import torch
 
 HERE = Path(__file__).resolve().parents[1]
 # Well-known compute capabilities -> build suffix ("": sm_80 original names); any major >= 8 is also accepted dynamically.
+# FITQ_SM70_PATCHED
 ARCHS = {
+    (7, 0): "sm70",
     (8, 0): "",
     (8, 6): "sm86",
     (8, 9): "sm89",
@@ -67,7 +69,7 @@ ARCH_KERNELS = {
     "hx_pmsplit_sm12x": (
         "enc/pmsplit_sm12x.cu",
         [],
-        ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)),
+        ((7, 0), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)),
     ),
 }
 _LOADED: dict = {}
@@ -109,8 +111,7 @@ def is_supported_arch(arch: tuple[int, int]) -> bool:
         isinstance(arch, tuple)
         and len(arch) == 2
         and all(isinstance(x, int) and not isinstance(x, bool) for x in arch)
-        and arch[0] >= 8
-        and 0 <= arch[1] <= 9
+        and (arch == (7, 0) or (arch[0] >= 8 and 0 <= arch[1] <= 9))
     )
 
 
@@ -257,6 +258,23 @@ def build_dir(name: str, arch: tuple = (8, 0)) -> Path:
     if (prebuilt / f"{mod}.so").is_file() and _stamp_matches(prebuilt / STAMP):
         return prebuilt
     return cache_root() / leaf
+
+
+def prebuilt_complete(arch: tuple[int, int] | None = None) -> bool:
+    """True when every required CUDA extension for ``arch`` has a matching prebuilt ``.so`` and ``BUILT.json``."""
+    try:
+        target = device_arch() if arch is None else tuple(arch)
+        if not is_supported_arch(target):
+            return False
+        suffix = arch_suffix(target)
+        for name in (*KERNELS.keys(), *arch_kernels(target)):
+            mod = f"{name}_{suffix}" if suffix else name
+            bd = build_dir(name, target)
+            if not ((bd / f"{mod}.so").is_file() and _stamp_matches(bd / STAMP)):
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def stamp() -> dict:

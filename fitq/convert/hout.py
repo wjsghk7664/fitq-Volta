@@ -133,7 +133,31 @@ def _tc_ok(*ts: torch.Tensor) -> bool:
     return all(t.is_cuda for t in ts)
 
 
+# FITQ_SM70_HOUT_FP16
+_FP16_SAFE_MAX = 60000.0
+
+
+def _volta_half_ok(X: torch.Tensor) -> bool:
+    if not X.is_cuda:
+        return False
+    if tuple(int(c) for c in torch.cuda.get_device_capability(X.device)) != (7, 0):
+        return False
+    if X.dtype == torch.float16:
+        return bool(torch.isfinite(X).all())
+    if X.numel() == 0:
+        return True
+    mx = float(X.detach().abs().max())
+    return (mx <= _FP16_SAFE_MAX) and (mx == mx)
+
+
 def _hilo(X: torch.Tensor, sums: str):
+    if X.is_cuda and tuple(int(c) for c in torch.cuda.get_device_capability(X.device)) == (7, 0):
+        if _volta_half_ok(X):
+            if X.dtype == torch.float16:
+                return X, None
+            hi = X.to(torch.float16)
+            return (hi, None) if sums == "bf16" else (hi, (X.float() - hi.float()).to(torch.float16))
+        return None, None
     if X.dtype == torch.bfloat16:
         return X, None
     hi = X.to(torch.bfloat16)
@@ -152,6 +176,10 @@ def _gram_add(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
         acc.addmm_(Xf.T, Xf)
         return
     hi, lo = _hilo(X, sums)
+    if hi is None:
+        Xf = X.float()
+        acc.addmm_(Xf.T, Xf)
+        return
     from fitq.convert.runtime.compat import mm_f32
     from fitq.convert.syrk import syrk_gram
     acc += syrk_gram(hi, psd_tol=None)
@@ -169,6 +197,9 @@ def _blocks(X: torch.Tensor, b: int = BLK, sums: str = "ieee") -> torch.Tensor:
         return torch.bmm(Xb.transpose(1, 2), Xb)
     from fitq.convert.runtime.compat import bmm_f32
     hi, lo = _hilo(X, sums)
+    if hi is None:
+        Xb = X.float().view(T, m // b, b).transpose(0, 1)
+        return torch.bmm(Xb.transpose(1, 2), Xb)
     hb = hi.reshape(T, m // b, b).transpose(0, 1)
     out = bmm_f32(hb.transpose(1, 2), hb)
     if lo is not None:
@@ -182,6 +213,10 @@ def _mm32(a: torch.Tensor, b: torch.Tensor, sums: str) -> torch.Tensor:
     if sums == "ieee" or not _tc_ok(a, b):
         return a.float() @ b.float()
     from fitq.convert.runtime.compat import mm_f32
+    if a.is_cuda and tuple(int(c) for c in torch.cuda.get_device_capability(a.device)) == (7, 0):
+        if _volta_half_ok(a) and _volta_half_ok(b):
+            return mm_f32(a.to(torch.float16), b.to(torch.float16))
+        return a.float() @ b.float()
     return mm_f32(a.to(torch.bfloat16), b.to(torch.bfloat16))
 
 

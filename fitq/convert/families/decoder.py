@@ -67,8 +67,9 @@ class DecoderArch(FamilyAdapter):
                         f"mask function {fn_name!r} not found in {self.M.__name__} or transformers.masking_utils"
                     ) from None
 
+            from fitq.convert.runtime.compat import call_causal_mask_fn
             masks = {
-                t: _mask_fn(fn)(**mk)
+                t: call_causal_mask_fn(_mask_fn(fn), **mk)
                 for t, fn in self.st.arch["layer_types"].items()
                 if t in needed_types
             }

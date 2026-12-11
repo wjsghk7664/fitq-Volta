@@ -27,6 +27,93 @@
 #include <mutex>
 #include <utility>
 
+// FITQ_SM70_VOLTA_POLYFILL
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+template <typename T>
+__device__ __forceinline__ T fitq_sm70_reduce_add_sync(unsigned mask, T v) {
+  if (mask == 0xffffffffu) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+  }
+  T acc = (T)0;
+  unsigned m = mask;
+  while (m) {
+    int src = __ffs(m) - 1;
+    acc += __shfl_sync(mask, v, src);
+    m &= m - 1u;
+  }
+  return acc;
+}
+
+template <typename T>
+__device__ __forceinline__ T fitq_sm70_reduce_min_sync(unsigned mask, T v) {
+  if (mask == 0xffffffffu) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      T o = __shfl_xor_sync(0xffffffffu, v, off);
+      if (o < v) v = o;
+    }
+    return v;
+  }
+  int first = __ffs(mask) - 1;
+  T best = __shfl_sync(mask, v, first);
+  unsigned m = mask & (mask - 1u);
+  while (m) {
+    int src = __ffs(m) - 1;
+    T o = __shfl_sync(mask, v, src);
+    if (o < best) best = o;
+    m &= m - 1u;
+  }
+  return best;
+}
+
+template <typename T>
+__device__ __forceinline__ T fitq_sm70_reduce_max_sync(unsigned mask, T v) {
+  if (mask == 0xffffffffu) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      T o = __shfl_xor_sync(0xffffffffu, v, off);
+      if (o > v) v = o;
+    }
+    return v;
+  }
+  int first = __ffs(mask) - 1;
+  T best = __shfl_sync(mask, v, first);
+  unsigned m = mask & (mask - 1u);
+  while (m) {
+    int src = __ffs(m) - 1;
+    T o = __shfl_sync(mask, v, src);
+    if (o > best) best = o;
+    m &= m - 1u;
+  }
+  return best;
+}
+
+template <typename T>
+__device__ __forceinline__ T fitq_sm70_reduce_or_sync(unsigned mask, T v) {
+  if (mask == 0xffffffffu) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v |= __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+  }
+  T acc = (T)0;
+  unsigned m = mask;
+  while (m) {
+    int src = __ffs(m) - 1;
+    acc |= __shfl_sync(mask, v, src);
+    m &= m - 1u;
+  }
+  return acc;
+}
+
+#define __reduce_add_sync(mask, val) fitq_sm70_reduce_add_sync((mask), (val))
+#define __reduce_min_sync(mask, val) fitq_sm70_reduce_min_sync((mask), (val))
+#define __reduce_max_sync(mask, val) fitq_sm70_reduce_max_sync((mask), (val))
+#define __reduce_or_sync(mask, val)  fitq_sm70_reduce_or_sync((mask), (val))
+#endif
+
+
 #define QINF __int_as_float(0x7f800000)
 // block size NT is a template parameter of the kernel (512, or 1024 = twice the resident warps where
 // the shared layout allows only one block per SM); per NT: ROUND = NT * CPT candidates per round, NW warps, NB = 2 NT

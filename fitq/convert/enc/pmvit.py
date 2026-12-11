@@ -1,3 +1,4 @@
+# FITQ_SM70_PATCHED
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
 """Long-state (L <= 32) hash trellis codes with group-pruned beam Viterbi: the encoder of the FITQ 1.0 pm codes
@@ -568,7 +569,7 @@ class PMCode:
         n = X.shape[1]
         if not (8 <= n <= 64 and (n & 7) == 0):
             return False
-        if torch.cuda.get_device_capability(X.device)[0] < 8:
+        if torch.cuda.get_device_capability(X.device)[0] < 7:
             return False
         return True
 
@@ -600,7 +601,7 @@ class PMCode:
             and 8 <= n <= 64
             and n % 8 == 0
             and X.is_cuda
-            and torch.cuda.get_device_capability(X.device)[0] >= 8
+            and torch.cuda.get_device_capability(X.device)[0] >= 7
         )
 
     def _encode_q2_fused(self, X, K):
@@ -625,7 +626,7 @@ class PMCode:
                 and 8 <= n <= 64 and n % 8 == 0 and X.is_cuda):
             return False
         cap = tuple(torch.cuda.get_device_capability(X.device))
-        return cap in SM12X_ARCHS or cap[0] >= 8
+        return cap in SM12X_ARCHS or cap[0] >= 7
 
     def _encode_sm12x(self, X, K):
         """Both tail-biting passes on pmsplit_sm12x.cu -> (states, status, status).

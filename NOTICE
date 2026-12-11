@@ -17,3 +17,27 @@ Third-Party Attributions
   (https://github.com/mattbelli/ds41-flash-3x80gb, encode/fitq/).
 - Calibration and evaluation text provenance and third-party dataset notices
   are recorded in fitq/text/NOTICE.md.
+
+Fork Modifications (fitq-Volta — NVIDIA Volta sm_70 / Tesla V100 Support)
+-------------------------------------------------------------------------
+Copyright 2026 wjsghk7664 (https://github.com/wjsghk7664/fitq-Volta)
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This public fork is derived from Morrowmake/fitq (Apache-2.0 for code;
+CC-BY-4.0 for FORMAT.md and conformance vectors as noted in LICENSE-CC-BY-4.0)
+and adds:
+- NVIDIA Volta (sm_70 / Tesla V100) warp-shuffle polyfills (`__shfl_xor_sync` /
+  `__shfl_sync`) for Ampere `redux.sync` intrinsics in the 6 CUDA trellis
+  encoders (`fitq/convert/enc/*.cu`), guarded by `#if __CUDA_ARCH__ < 800` so
+  sm_80+ code generation is completely unchanged.
+- Volta 96 KiB (`98304` B) opt-in shared-memory lookup on PyTorch < 2.7
+  (`fitq/convert/runtime/compat.py`), PyTorch < 2.7 `clock.py` `pci_domain_id`
+  compatibility guard, and portable `transformers` 4.x / 5.x causal mask
+  invocation (`call_causal_mask_fn`).
+- Prebuilt CUDA extension preflight detection (`build.prebuilt_complete()` in
+  `fitq/convert/runtime/build.py` and `fitq/quantize.py`) allowing runtime
+  conversion without `nvcc` when matching `.so` + `BUILT.json` artifacts exist.
+- Volta FP16 HMMA Tensor Core compute default (`FITQ_COMPUTE_DTYPE=auto|fp16|fp32|bf16`)
+  and `ctypes` `cublasGemmEx` / `cublasGemmStridedBatchedEx` FP16xFP16->FP32
+  exact-accumulation fallback on PyTorch < 2.8 (`compat.py`, `registry.py`,
+  `hout.py`, `ends.py`, `a8.py`, `driver.py`) with automatic FP32 overflow guard.

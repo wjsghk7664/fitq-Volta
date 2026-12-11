@@ -33,7 +33,8 @@ class Qwen35Arch(DecoderArch):
             pos = torch.arange(S, device=self.dev).view(1, 1, -1).expand(4, B, -1)
             text_pos, pos3 = pos[0], pos[1:]
             mk = dict(config=self.tc, inputs_embeds=x, attention_mask=None, past_key_values=None, position_ids=text_pos)
-            masks = {t: getattr(self.M, fn)(**mk) for t, fn in self.st.arch["layer_types"].items()}
+            from fitq.convert.runtime.compat import call_causal_mask_fn
+            masks = {t: call_causal_mask_fn(getattr(self.M, fn), **mk) for t, fn in self.st.arch["layer_types"].items()}
             pe = self.rotary(x, pos3)
             self._kw = {
                 key: {

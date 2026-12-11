@@ -1401,7 +1401,29 @@ def main(argv=None):
                         with torch.no_grad():
                             if with_up and tap is not None:
                                 tap.first()
+                            # FITQ_SM70_FP16_GUARD
+                            if getattr(layer, '_fitq_promoted_fp32', False) and x.dtype != torch.float32:
+                                x = x.float()
                             y = arch.run_layer(layer, l, x, st.ids[rows], **app_kw)
+                            if arch.dtype == torch.float16 and not bool(torch.isfinite(y).all()):
+                                if i == 0 and not with_up and recd is None:
+                                    log(f'  layer {l}: FP16 overflow detected on sm_70 -> promoting layer {l} to FP32')
+                                    if hooks is not None:
+                                        hooks.H.clear(); hooks.n.clear(); hooks._seen.clear(); hooks._call.clear(); hooks.leader.clear()
+                                    layer.float()
+                                    setattr(layer, '_fitq_promoted_fp32', True)
+                                    y32 = arch.run_layer(layer, l, x.float(), st.ids[rows], **app_kw)
+                                    if not bool(torch.isfinite(y32).all()):
+                                        raise RuntimeError(f'layer {l}: non-finite activations even after FP32 fallback')
+                                    y = y32.to(torch.float16) if float(y32.abs().max()) <= 60000.0 else y32
+                                else:
+                                    raise RuntimeError(
+                                        f'FITQ_FP16_OVERFLOW: layer {l} batch {i} produced non-finite FP16 activations '
+                                        '(re-run with FITQ_COMPUTE_DTYPE=fp32)'
+                                    )
+                            elif getattr(layer, '_fitq_promoted_fp32', False) and y.dtype == torch.float32:
+                                if float(y.abs().max()) <= 60000.0:
+                                    y = y.to(torch.float16)
                             if with_up:
                                 fwd = lambda h: arch.run_layer(layer, l, h, st.ids[rows], **app_kw)   # noqa: E731
                                 xt = next(cit)[2] if cit is not None else comp_input(l, par, rows)

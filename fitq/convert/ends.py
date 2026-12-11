@@ -44,7 +44,7 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
     def _accum(chunk: torch.Tensor) -> None:
         nonlocal H, n
         x = arch.final(chunk)
-        if use_tc and x.dtype == torch.bfloat16:
+        if use_tc and x.dtype in (torch.bfloat16, torch.float16):
             from fitq.convert.syrk import syrk_gram
             X2 = x.reshape(-1, D)
             H.add_(syrk_gram(X2))

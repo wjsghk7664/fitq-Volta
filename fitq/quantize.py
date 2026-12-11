@@ -314,25 +314,33 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
         if cvd is not None:
             gpus = [t.strip() for t in cvd.split(",") if t.strip()]
+    # FITQ_SM70_PREFLIGHT
+    from fitq.convert.runtime import build as cuda_build
     smi = _query_nvidia_smi_gpus()
+    selected_arches: set[tuple[int, int]] = set()
     if smi:
         selected = [g for g in gpus if g in smi] if gpus else sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
         for gid in selected:
             _, (maj, minr) = smi[gid]
-            if maj < 8:
+            if not cuda_build.is_supported_arch((maj, minr)):
                 raise QuantizeError(
                     f"preflight failed: GPU {gid} has compute capability sm_{maj}{minr}; "
-                    f"FITQ CUDA trellis encoders require NVIDIA Ampere or newer (sm_80+)"
+                    f"FITQ CUDA trellis encoders require NVIDIA Volta (sm_70) or Ampere+ (sm_80+)"
                 )
+            selected_arches.add((maj, minr))
 
-    from fitq.convert.runtime import build as cuda_build
-    ch = cuda_build.cuda_home()
-    nvcc = (Path(ch) / "bin" / "nvcc") if ch else None
-    if not (nvcc and nvcc.is_file()) and shutil.which("nvcc") is None:
-        raise QuantizeError(
-            "preflight failed: CUDA compiler 'nvcc' not found (install the CUDA toolkit or set CUDA_HOME "
-            "so FITQ CUDA trellis extensions can compile)"
-        )
+    all_prebuilt = bool(selected_arches) and all(cuda_build.prebuilt_complete(ar) for ar in selected_arches)
+    if not all_prebuilt:
+        try:
+            ch = cuda_build.cuda_home()
+        except Exception:
+            ch = None
+        nvcc = (Path(ch) / "bin" / "nvcc") if ch else None
+        if not (nvcc and nvcc.is_file()) and shutil.which("nvcc") is None:
+            raise QuantizeError(
+                "preflight failed: CUDA compiler 'nvcc' not found and prebuilt CUDA extensions are absent "
+                "(install CUDA toolkit / set CUDA_HOME or place prebuilt .so + BUILT.json under fitq/convert/torch_ext/)"
+            )
 
 
 def _hout_cmd(

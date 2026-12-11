@@ -132,7 +132,8 @@ class Glm5NextArch(DecoderArch):
             pos = torch.arange(S, device=self.dev).unsqueeze(0)
             kw = {}
             for t, fn in self.st.arch["layer_types"].items():
-                m = getattr(self.M, fn)(config=self.tc, inputs_embeds=x, attention_mask=None, past_key_values=None)
+                from fitq.convert.runtime.compat import call_causal_mask_fn
+                m = call_causal_mask_fn(getattr(self.M, fn), config=self.tc, inputs_embeds=x, attention_mask=None, past_key_values=None)
                 m = (torch.ones(B, S, dtype=torch.bool, device=self.dev) if m is None else m).bool()
                 kw[t] = dict(
                     attention_mask=m, position_ids=pos, position_embeddings=None,

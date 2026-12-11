@@ -287,11 +287,12 @@ class Inkling2LoopArch(DecoderArch):
             x = torch.zeros(B, S, self.D, dtype=self.dtype, device=self.dev)
             pos = torch.arange(S, device=self.dev).unsqueeze(0)
             mk = dict(config=self.tc, inputs_embeds=x, attention_mask=None, cache=None, position_ids=pos)
-            conv = getattr(self.M, self.st.arch["conv_mask"])(**mk)
+            from fitq.convert.runtime.compat import call_causal_mask_fn
+            conv = call_causal_mask_fn(getattr(self.M, self.st.arch["conv_mask"]), **mk)
             self._kw = {
                 key: {
                     t: dict(
-                        attention_mask=getattr(self.M, fn)(**mk), conv_mask=conv, cache=None, position_ids=pos,
+                        attention_mask=call_causal_mask_fn(getattr(self.M, fn), **mk), conv_mask=conv, cache=None, position_ids=pos,
                         relative_distance=self.M.get_relative_distance(x, None, is_sliding=(t == self.st.arch["sliding_type"])),
                     )
                     for t, fn in self.st.arch["layer_types"].items()
