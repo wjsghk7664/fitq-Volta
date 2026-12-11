@@ -2130,6 +2130,7 @@ struct DevInfo {
   int max_smem = 0;
   int smem_per_sm = 0;
   int sm_count = 0;
+  int cc_major = 8;
   bool valid = false;
 };
 
@@ -2188,6 +2189,7 @@ static DevInfo get_dev_info(int dev) {
   C10_CUDA_CHECK(cudaDeviceGetAttribute(&di.max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
   C10_CUDA_CHECK(cudaDeviceGetAttribute(&di.smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
   C10_CUDA_CHECK(cudaDeviceGetAttribute(&di.sm_count, cudaDevAttrMultiProcessorCount, dev));
+  C10_CUDA_CHECK(cudaDeviceGetAttribute(&di.cc_major, cudaDevAttrComputeCapabilityMajor, dev));
   if (di.smem_per_sm < di.max_smem) di.smem_per_sm = di.max_smem;
   di.valid = true;
   g_dev_info[dev] = di;
@@ -2343,7 +2345,11 @@ std::vector<torch::Tensor> encode_tiles(
   int* status_p = status.data_ptr<int>();
 
   if (K <= 512) {
-    if (B <= 2 * di.sm_count) {
+    if (di.cc_major == 7) {
+      // Volta sm_70 (96 KiB SMEM): 512 thr x 2 blk/SM (64 regs, 1024 thr/SM, zero spills) beats
+      // 256 thr x MIN_BLKS=4/6 (SMEM-capped at 3 blk/SM = 768 thr/SM, with 40-reg spills at MIN_BLKS=6).
+      dispatch_one<512, 512, 128, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
+    } else if (B <= 2 * di.sm_count) {
       dispatch_one<512, 512, 128, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     } else if (B <= 8 * di.sm_count) {
       // Mid-batch wave-tail guard: 4 blk/SM (64 regs) avoids 1.1x-wave 40-reg tail latency
@@ -2355,7 +2361,8 @@ std::vector<torch::Tensor> encode_tiles(
   } else if (K <= 1024) {
     if (B <= di.sm_count) {
       dispatch_one<1024, 1024, 96, 1, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
-    } else if (B <= 4 * di.sm_count) {
+    } else if (di.cc_major == 7 || B <= 4 * di.sm_count) {
+      // Volta sm_70 (96 KiB SMEM): 46.8 KiB x 2 = 93.6 KiB fits at most 2 blk/SM; MIN_BLKS=2 avoids 40-reg spills
       // Mid-batch wave-tail guard: 2 blk/SM (64 regs) avoids 1.1x-wave 40-reg tail latency
       dispatch_one<1024, 512, 128, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     } else {

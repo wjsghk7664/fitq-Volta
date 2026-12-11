@@ -41,3 +41,8 @@ and adds:
   and `ctypes` `cublasGemmEx` / `cublasGemmStridedBatchedEx` FP16xFP16->FP32
   exact-accumulation fallback on PyTorch < 2.8 (`compat.py`, `registry.py`,
   `hout.py`, `ends.py`, `a8.py`, `driver.py`) with automatic FP32 overflow guard.
+- Volta spill-free `pmsplit_sm12x.cu` launch-bounds dispatch (`cc_major == 7`),
+  physics-based multi-GPU Dense LPT lockstep bin-packing (`layer.py`), zero-copy
+  Lead Bin 0 reservation & fast adaptive polling (`driver_workers.py`, `driver.py`),
+  zero-PCIe in-place CPU `finalize_accum` (`capshard.py`), and 16 GB VRAM
+  `free_cuda_mem` GC-thrash guard (`runner.py`).

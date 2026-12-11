@@ -493,8 +493,19 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
     return records, stats, orig
 
 
+def _dense_code_cost_factor(c, plain: str | None) -> float:
+    if plain is not None:
+        return 0.05
+    name = str(getattr(c, "name", "") or (c.describe().get("code") if hasattr(c, "describe") else "")).lower()
+    if name == "t3p5":
+        return 0.80
+    if name in ("t2", "t2p5", "t3"):
+        return 1.15
+    return 1.0
+
+
 def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None, ctx: LayerCtx, log,
-                     only: set | None = None, stage: int = 0) -> dict:
+                     only: set | None = None, stage: int = 0, n_shards: int = 1) -> dict:
     """Partition the independent dense linears of one stage into LPT-ordered, 100% bit-exact tasks.
 
     Model-agnostic (zero model/projection/shape hardcoding):
@@ -569,8 +580,21 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
                              f"one-sided fallback)")
         idx = len(order)
         order.append(name)
-        if two:
-            groups.append({"names": [name], "leaders": [leader], "numel": numel, "first_idx": idx, "two": two})
+        m_out, n_in = int(w.shape[0]), int(w.shape[1])
+        h_bytes = n_in * n_in * 4
+        # Physics-based wall-time cost: packing (numel * code_factor) + H_in Cholesky/step cost (n_in^3)
+        # + two-sided H_out Cholesky/wavefront cost (m_out^3). Automatically balances down_proj vs gate/up/attn!
+        est_cost = (
+            float(numel) * _dense_code_cost_factor(c, plain)
+            + 1.8e-11 * float(n_in ** 3)
+            + (0.8e-11 * float(m_out ** 3) if two else 0.0)
+        )
+        legacy_shards = os.environ.get("FITQ_DENSE_LEGACY_SHARDS", "").strip() == "1"
+        if two or (n_shards > 1 and not legacy_shards):
+            groups.append({
+                "names": [name], "leaders": [leader], "numel": numel,
+                "first_idx": idx, "two": two, "est_cost": est_cost, "h_bytes": h_bytes,
+            })
         else:
             bk = plain if plain is not None else (
                 c.batch_key() if hasattr(c, "batch_key") else (
@@ -580,7 +604,10 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
             gkey = (key, bk)
             grp = one_groups.get(gkey)
             if grp is None:
-                grp = {"names": [name], "leaders": [leader], "numel": numel, "first_idx": idx, "two": False}
+                grp = {
+                    "names": [name], "leaders": [leader], "numel": numel,
+                    "first_idx": idx, "two": False, "est_cost": est_cost, "h_bytes": h_bytes,
+                }
                 one_groups[gkey] = grp
                 groups.append(grp)
             else:
@@ -588,7 +615,48 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
                 if leader not in grp["leaders"]:
                     grp["leaders"].append(leader)
                 grp["numel"] += numel
-    groups.sort(key=lambda g: (-g["numel"], g["first_idx"]))
+                grp["est_cost"] += est_cost
+                grp["h_bytes"] = max(grp["h_bytes"], h_bytes)
+    legacy_shards = os.environ.get("FITQ_DENSE_LEGACY_SHARDS", "").strip() == "1"
+    if n_shards > 1 and not legacy_shards and len(groups) > n_shards:
+        # LPT bin-pack independent dense linears into <= n_shards balanced multi-linear lockstep bins:
+        # - eliminates gate+up 50% straggler imbalance in onesided mode
+        # - preserves lockstep wavefront batching across big+small linears in twosided mode
+        # - tie-breaks by leader affinity and puts the largest-Hessian bin (down_proj + o_proj) in slot 0
+        #   so the lead executes it in-memory with zero disk serialization of multi-GB Hessians.
+        units = sorted(groups, key=lambda g: (-g["est_cost"], -g["h_bytes"], g["first_idx"]))
+        bins = [{
+            "names": [], "leaders": [], "leader_set": set(), "numel": 0,
+            "first_idx": 10**9, "two": False, "est_cost": 0.0, "h_bytes": 0,
+        } for _ in range(n_shards)]
+        for u in units:
+            min_cost = min(b["est_cost"] for b in bins)
+            def _bin_key(bi_b):
+                bi, b = bi_b
+                share_ld = 0 if any(ld in b["leader_set"] for ld in u["leaders"]) else 1
+                near_min = b["est_cost"] <= min_cost * 1.04 + 1.0
+                return (
+                    0 if near_min else 1,
+                    b["est_cost"] if not near_min else 0.0,
+                    share_ld,
+                    b["est_cost"],
+                    bi,
+                )
+            _, chosen = min(enumerate(bins), key=_bin_key)
+            chosen["names"].extend(u["names"])
+            for ld in u["leaders"]:
+                if ld not in chosen["leader_set"]:
+                    chosen["leader_set"].add(ld)
+                    chosen["leaders"].append(ld)
+            chosen["numel"] += u["numel"]
+            chosen["est_cost"] += u["est_cost"]
+            chosen["two"] = chosen["two"] or u["two"]
+            chosen["first_idx"] = min(chosen["first_idx"], u["first_idx"])
+            chosen["h_bytes"] += u["h_bytes"]
+        groups = [b for b in bins if b["names"]]
+        groups.sort(key=lambda g: (-g["h_bytes"], -g["est_cost"], g["first_idx"]))
+    else:
+        groups.sort(key=lambda g: (-g["h_bytes"], -g["numel"], g["first_idx"]))
     tasks = []
     for ti, g in enumerate(groups):
         tasks.append({
@@ -597,6 +665,7 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
             "leaders": list(g["leaders"]),
             "numel": int(g["numel"]),
             "two": bool(g["two"]),
+            "h_bytes": int(g.get("h_bytes", 0)),
         })
     return {"tasks": tasks, "order": order, "pstats_exact": pstats_exact}
 

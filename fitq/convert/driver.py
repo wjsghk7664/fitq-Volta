@@ -850,11 +850,18 @@ def main(argv=None):
     def enc_total(name: str) -> dict:
         return _enc_total_impl(work, name, log=log)
 
+    def _dense_shard_count() -> int:
+        if a.capture_shards > 1:
+            return int(a.capture_shards)
+        if a.expert_workers:
+            return max(1, len(live_workers(work, 10.0)) + 1)
+        return 1
+
     def _post_dense_shards(layer, l: int, pfx: str, hres: dict, hd, c, store, *, only: set | None = None, stage: int = 0):
-        return _post_dense_shards_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage)
+        return _post_dense_shards_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage, n_shards=_dense_shard_count())
 
     def _dense_stage_sharded(layer, l: int, pfx: str, hres: dict, hd, c, store, *, only: set | None = None, stage: int = 0):
-        return _dense_stage_sharded_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage)
+        return _dense_stage_sharded_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage, n_shards=_dense_shard_count())
 
     def dense_part(layer, l: int, hres: dict, hd, c, *, store=None) -> dict:
         """The dense linears of decoder layer l rounded: the part 'dense' (quantise_layer; --pipeline: a dense task in
@@ -1053,7 +1060,7 @@ def main(argv=None):
                         else:
                             deferred_d.append(mt)
                     for mt in deferred_d:
-                        if store.wait(mt["tag"], [mt["tag"]], poll_sec=1.0, block=True) is None:
+                        if store.wait(mt["tag"], [mt["tag"]], poll_sec=None, block=True) is None:
                             _run_dtask(mt)
                 finally:
                     if blk is not None:

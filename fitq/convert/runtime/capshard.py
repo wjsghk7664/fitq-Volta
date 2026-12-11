@@ -368,7 +368,8 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
         for idx, k in enumerate(meta["keys"]):
             bin_p = adir / f"H_{idx:04d}.bin"
             buf = _mmap_f64(bin_p, tuple(meta["shapes"][k]), create_zero=False)
-            H_out[k] = (buf.to(dev) / meta["n"][k]).float().cpu()
+            buf.div_(float(meta["n"][k]))
+            H_out[k] = buf.float()
             del buf
             bin_p.unlink(missing_ok=True)
         res = {"H": H_out, "leader": meta["leader"], "n": meta["n"], "n_tok": int(meta["n_tok"])}
@@ -379,10 +380,12 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
                 n_p = adir / f"N_{idx:04d}.bin"
                 cbuf = _mmap_f64(c_p, tuple(meta["up_shapes"][k]), create_zero=False)
                 nbuf = _mmap_f64(n_p, tuple(meta["up_shapes"][k]), create_zero=False)
-                n_k = meta["up_n"][k]
+                n_k = float(meta["up_n"][k])
+                cbuf.div_(n_k)
+                nbuf.div_(n_k)
                 up_out[k] = {
-                    "C": (cbuf.to(dev) / n_k).float().cpu(),
-                    "N": (nbuf.to(dev) / n_k).float().cpu(),
+                    "C": cbuf.float(),
+                    "N": nbuf.float(),
                 }
                 del cbuf, nbuf
                 c_p.unlink(missing_ok=True)

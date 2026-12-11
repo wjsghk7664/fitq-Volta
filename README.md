@@ -51,6 +51,28 @@ Upstream `Morrowmake/fitq` targets NVIDIA Ampere+ (`sm_80+`) and defaults to `to
 
 ---
 
+### 3. Volta Spill-Free Kernel & 3× Tesla V100 Dense Multi-GPU Acceleration (`Qwen/Qwen3-4B-Instruct-2507`)
+
+#### A. Volta (`sm_70`, 96 KiB SMEM) `pmsplit_sm12x` Kernel Throughput (0-bit Exact vs Reference, `diff = 0`)
+
+On 96 KiB SMEM Volta GPUs, upstream large-batch `MIN_BLKS=6` (`K <= 512`) and `MIN_BLKS=3` (`K <= 1024`) launch bounds force a 40-register cap with local-memory spills while SMEM physically caps occupancy at 3 and 2 blocks/SM respectively. Dispatching the spill-free `NT=512, MIN_BLKS=2` (64 regs, 1024 threads/SM) kernel on `cc_major == 7` eliminates register spills with **0-bit exact** states:
+
+| Code / Effort | Batch `B` (tiles) | Upstream `sm_70` | **`fitq-Volta` Spill-Free** | Speedup | Exact Diff |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| `t4 keep512` (`K=512`) | `320` | 4.55 M w/s | **6.38 M w/s** | **+40.2%** | `0` |
+| `t4 keep512` (`K=512`) | `1216` | 4.96 M w/s | **6.22 M w/s** | **+25.4%** | `0` |
+| `t4 1x` (`K=1024`) | `608` | 3.48 M w/s | **4.07 M w/s** | **+17.0%** | `0` |
+| `t5 keep512` (`K=512`) | `1216` | 4.72 M w/s | **5.99 M w/s** | **+26.9%** | `0` |
+
+#### B. 3× Tesla V100 Dense Model Conversion (`Qwen3-4B-Instruct-2507`, `4B` Dense, `fitq verify PASS`)
+
+| Mode / Scope | 1× V100 | Pre-Opt 3× V100 | **`fitq-Volta` 3× V100 (Balanced LPT + Zero-Copy Lead)** | Steady-State / Layer | Quality Delta vs 1× V100 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`fast keep512` (`onesided`, 6 layers / `0.606B` w)** | 211.6s (`33.0s/L`) | 137.4s (`21.0s/L`, `1.54×`) | **99.3s (`13.0s/L`, `2.54×` steady)** | **13.0s** (`8.8s/8.4s/8.0s` across 3 GPUs) | `mean_proxy` `0.00060914` vs `0.00060916` (`max\|Δ\|=6.7e-7`) |
+| **`standard 1x` (`twosided` + `H_out`, 3 layers / `0.303B` w)** | 201.9s (`55-58s/L`) | — | **114.7s (`28-30s/L`, `~2.0×`)** | **28-30s** (`18.4s/21.0s/20.2s` across 3 GPUs) | `mean_proxy2` `0.00002237` vs `0.00002237` (`max\|Δ\|=1.17e-9`) |
+
+---
+
 ## Quick Start on Tesla V100 (`sm_70`)
 
 ### Requirements
@@ -100,6 +122,8 @@ FITQ_SYRK=torch python3 -m fitq quantize   --model Qwen/Qwen3-30B-A3B --vram 24G
 | `fitq/convert/runtime/compat.py` | Register Volta `(7, 0): 98304` opt-in SMEM for PyTorch `< 2.7`; add `default_compute_dtype()`, `cublasGemmEx` / `cublasGemmStridedBatchedEx` FP16→FP32 fallback for PyTorch `< 2.8`, and `call_causal_mask_fn()` for `transformers 4.x/5.x` | Unchanged on `sm_80+` (`default_compute_dtype` stays `bf16`) |
 | `fitq/convert/families/{registry,decoder,qwen35,glm5n,inkling2}.py`, `fitq/convert/runtime/clock.py` | Use `default_compute_dtype(device)`, portable mask helper, and `pci_domain_id` guard for PyTorch `< 2.7` | Unchanged on `sm_80+` |
 | `fitq/convert/{hout,ends,a8,driver}.py` | Native FP16 Tensor Core path on Volta `(7, 0)` (with `<= 60000` range guard & automatic per-layer FP32 overflow promotion) | Unchanged on `sm_80+` |
+| `fitq/convert/enc/pmsplit_sm12x.cu` | Spill-free Volta (`cc_major == 7`, 96 KiB SMEM) `NT=512, MIN_BLKS=2` dispatch for `K <= 512` / `K <= 1024` (+17% to +40%, 0-bit exact) | **None** (`cc_major == 7` guard) |
+| `fitq/convert/{layer,driver_workers,driver,runner}.py`, `fitq/convert/runtime/capshard.py` | Physics-based multi-GPU Dense LPT lockstep bin-packing (`FITQ_DENSE_LEGACY_SHARDS=1` opt-out), zero-copy Lead Bin 0 reservation (avoids multi-GB `down_proj` Hessian disk I/O), zero-PCIe CPU in-place `finalize_accum`, adaptive 20 ms worker polling, worker `comp_advance` layer cache reuse, and 16 GB VRAM `free_cuda_mem` GC-thrash guard | Improves multi-GPU dense balance on all GPUs; unchanged on 1-GPU & `>= 48 GB` VRAM GC threshold |
 
 ---
 

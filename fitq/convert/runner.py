@@ -215,7 +215,9 @@ def free_cuda_mem(
     if min_free_gib is not None:
         if dev is None or dev.type != "cuda":
             return
-        if free_vram_bytes(dev) >= int(min_free_gib * (1 << 30)):
+        total_b = int(torch.cuda.get_device_properties(dev).total_memory)
+        eff_min_b = min(int(min_free_gib * (1 << 30)), int(total_b * 0.35))
+        if free_vram_bytes(dev) >= eff_min_b:
             return
     if collect_gc:
         gc.collect()

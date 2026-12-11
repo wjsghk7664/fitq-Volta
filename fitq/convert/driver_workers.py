@@ -114,7 +114,7 @@ class SharedChunkStore(ChunkStore):
         super().__init__(name, **kwargs)
         self.lead, self.defer = lead, defer
         self.gate = None
-        self._poll_backoff = 0.1
+        self._poll_backoff = 0.02
 
     def load(self, key: str):
         if self.lead:
@@ -137,10 +137,10 @@ class SharedChunkStore(ChunkStore):
             return ("done", [])
         st_t = task_status(self.dir / f"{tag}.claim", [self.dir / f"{k}.pt" for k in keys])
         if st_t == TaskStatus.DONE:
-            self._poll_backoff = 0.1
+            self._poll_backoff = 0.02
             return ("done", [super(SharedChunkStore, self).load(k) for k in keys])
         if st_t in (TaskStatus.OPEN, TaskStatus.CLAIMED_SELF, TaskStatus.STALE) and self.claim(tag):
-            self._poll_backoff = 0.1
+            self._poll_backoff = 0.02
             self.log(f"  {self.dir.name}: chunk {tag} taken over (its card worker stopped)")
             return ("taken_over", None)
         return ("pending", None)
@@ -155,7 +155,7 @@ class SharedChunkStore(ChunkStore):
             sys.exit(3)
         if poll_sec is None:
             sec = self._poll_backoff
-            self._poll_backoff = min(1.0, self._poll_backoff * 2.0)
+            self._poll_backoff = min(0.15, self._poll_backoff * 1.5)
         else:
             sec = poll_sec
         time.sleep(sec)
@@ -163,7 +163,7 @@ class SharedChunkStore(ChunkStore):
     def wait(self, tag: str, keys: list, poll_sec: float | None = None, block: bool = False):
         if not self.lead:
             return []
-        self._poll_backoff = 0.1
+        self._poll_backoff = 0.02
         while True:
             status, got = self.poll(tag, keys)
             if status == "done":
@@ -230,14 +230,18 @@ def load_dense_shard_inputs(dcap: Path, man: dict, task: dict) -> tuple[dict, di
 
 def post_dense_shards(
     layer, l: int, pfx: str, hres: dict, hd, c, store, *, capd: Path, sig: str, log: Callable[[str], None],
-    only: set | None = None, stage: int = 0,
+    only: set | None = None, stage: int = 0, n_shards: int = 1, plan: dict | None = None,
+    skip_tags: set[str] | None = None,
 ) -> tuple[dict, dict, dict, Path, list]:
     """Plan and atomically write per-leader / per-task dense shard inputs + manifest for layer ``l``."""
-    plan = plan_dense_tasks(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only, stage=stage)
+    if plan is None:
+        plan = plan_dense_tasks(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only, stage=stage, n_shards=n_shards)
     tasks = plan["tasks"]
+    skip = skip_tags or set()
     dcap = capd / f"L{l:03d}.dshards"
     dcap.mkdir(parents=True, exist_ok=True)
-    todo_tasks = [t for t in tasks if not (store.dir / f"{t['tag']}.pt").exists()]
+    pub_tasks = [t for t in tasks if t["tag"] not in skip]
+    todo_tasks = [t for t in pub_tasks if not (store.dir / f"{t['tag']}.pt").exists()]
     leader_files: dict[str, str] = {}
     man_tasks: list[dict] = []
     if todo_tasks:
@@ -250,7 +254,7 @@ def post_dense_shards(
                                if ("up" in hres and ld in hres["up"]) else None)}
                 atomic_torch_save(lobj, lp)
             leader_files[ld] = lf
-        for t in tasks:
+        for t in pub_tasks:
             hf = None
             if t["two"] and not (store.dir / f"{t['tag']}.pt").exists():
                 hf = f"{t['tag']}_hout.pt"
@@ -261,7 +265,7 @@ def post_dense_shards(
                               "numel": t["numel"], "hout_file": hf})
     else:
         man_tasks = [{"tag": t["tag"], "names": t["names"], "leaders": t["leaders"],
-                      "numel": t["numel"], "hout_file": None} for t in tasks]
+                      "numel": t["numel"], "hout_file": None} for t in pub_tasks]
     man = {
         "sig": sig, "layer": l, "stage": stage, "order": list(plan["order"]), "pstats_exact": plan["pstats_exact"],
         "hres_meta": {"leader": dict(hres["leader"]), "n": dict(hres["n"]), "n_tok": hres.get("n_tok")},
@@ -275,10 +279,10 @@ def post_dense_shards(
 
 def dense_stage_sharded(
     layer, l: int, pfx: str, hres: dict, hd, c, store, *, capd: Path, sig: str, log: Callable[[str], None],
-    only: set | None = None, stage: int = 0,
+    only: set | None = None, stage: int = 0, n_shards: int = 1,
 ) -> tuple[list, dict, dict]:
-    """Run one independent dense stage across lead + ``--worker`` GPUs (bit-exact vs 1-GPU)."""
-    plan = plan_dense_tasks(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only, stage=stage)
+    """Run one independent dense stage across lead + ``--worker`` GPUs with zero-copy lead placement."""
+    plan = plan_dense_tasks(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only, stage=stage, n_shards=n_shards)
     tasks = plan["tasks"]
     if not tasks:
         return [], dict(plan["pstats_exact"]), {}
@@ -295,8 +299,18 @@ def dense_stage_sharded(
             return assemble_dense_tasks(plan["order"], [saved], pfx, c, plan["pstats_exact"])
         return round_dense(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only)
 
+    # Zero-copy lead reservation: claim bin 0 (largest input Hessians, e.g. down_proj + o_proj) BEFORE
+    # posting the shard manifest so multi-GB Hessians are never serialized to disk or loaded by workers.
+    lead_reserved: set[str] = set()
+    lead_first_task: dict | None = None
+    first_t = tasks[0]
+    if store.load(first_t["tag"]) is None and store.claim(first_t["tag"]) and store.load(first_t["tag"]) is None:
+        lead_reserved.add(first_t["tag"])
+        lead_first_task = first_t
+
     plan, man, leader_files, dcap, todo_tasks = post_dense_shards(
-        layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage
+        layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage,
+        n_shards=n_shards, plan=plan, skip_tags=lead_reserved,
     )
     t_log = (lambda msg: None if msg.startswith("  would protect ") else log(msg))
 
@@ -319,8 +333,16 @@ def dense_stage_sharded(
     parts_by_tag: dict[str, dict] = {}
     deferred: list[dict] = []
     try:
+        if lead_first_task is not None:
+            parts_by_tag[lead_first_task["tag"]] = _run_lead_task(lead_first_task)
+        else:
+            saved0 = store.load(first_t["tag"])
+            if saved0 is not None:
+                parts_by_tag[first_t["tag"]] = saved0
         for mt in man["tasks"]:
             tag = mt["tag"]
+            if tag in parts_by_tag:
+                continue
             saved = store.load(tag)
             if saved is not None:
                 parts_by_tag[tag] = saved
@@ -329,7 +351,7 @@ def dense_stage_sharded(
             else:
                 deferred.append(mt)
         for mt in deferred:
-            got_list = store.wait(mt["tag"], [mt["tag"]], poll_sec=1.0, block=True)
+            got_list = store.wait(mt["tag"], [mt["tag"]], poll_sec=None, block=True)
             parts_by_tag[mt["tag"]] = _run_lead_task(mt) if got_list is None else got_list[0]
     finally:
         if todo_tasks:
@@ -552,7 +574,7 @@ class CaptureShardCoordinator:
                     self._active_accum_dirs.discard(d)
                     self.log("budget: stopping while waiting for capture slices (rerun to resume)")
                     sys.exit(3)
-                time.sleep(0.5)
+                time.sleep(0.02)
             if corrupt_err is not None:
                 if attempt == 0:
                     self.log(f"layer {l}: shared Gram accumulator corrupted ({corrupt_err}); resetting layer capture cleanly")
@@ -644,7 +666,7 @@ class CaptureShardCoordinator:
             if self.a.budget_min and (time.time() - self.t0) / 60 > self.a.budget_min:
                 self.log("budget: stopping while waiting for comp_advance slices (rerun to resume)")
                 sys.exit(3)
-            time.sleep(0.5)
+            time.sleep(0.02)
         self.log(f"layer {l}: comp_advance in {self.a.capture_shards} slices in {time.time() - t0:.1f}s")
 
     def capture_work(self, clock, get_worker_layer: Callable[[int], object], clear_worker_layer: Callable[[], None],
@@ -659,12 +681,19 @@ class CaptureShardCoordinator:
             box: dict = {}
             if fmt == capshard.COMP_FORMAT:
                 def run_c(j):
-                    clear_worker_layer()
-                    box["layer"] = self.arch.build_layer(l)
+                    # Reuse cached worker layer (already on GPU from dense sharding) instead of reloading from disk
+                    lyr = get_worker_layer(l, allow_comp_applied=True) if self.a.worker else self.arch.build_layer(l)
+                    if not self.a.worker:
+                        box["layer"] = lyr
                     if plan.get("in_todo"):
-                        self.apply_layer_dense_records(l, box["layer"])
+                        if self.a.worker:
+                            if not getattr(lyr, "_fitq_comp_applied", False):
+                                self.apply_layer_dense_records(l, lyr)
+                                setattr(lyr, "_fitq_comp_applied", True)
+                        else:
+                            self.apply_layer_dense_records(l, lyr)
                     with clock.phase("capture"):
-                        self.comp_advance_slice(l, box["layer"], plan, j, who)
+                        self.comp_advance_slice(l, lyr, plan, j, who)
                 got = self._take_shard_slice(d, plan["k"], capshard.comp_done_path, run_c)
             elif fmt == capshard.FORMAT:
                 def run_s(j):
@@ -712,9 +741,11 @@ class WorkerCoordinator:
             self._cache["layer_idx"] = None
             free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
 
-    def get_layer(self, layer_idx: int):
-        if self._cache["layer_idx"] == layer_idx and self._cache["layer"] is not None:
-            return self._cache["layer"]
+    def get_layer(self, layer_idx: int, *, allow_comp_applied: bool = False):
+        cur = self._cache["layer"]
+        if (self._cache["layer_idx"] == layer_idx and cur is not None
+                and (allow_comp_applied or not getattr(cur, "_fitq_comp_applied", False))):
+            return cur
         self.clear_layer()
         blk_new = self.arch.build_layer(layer_idx)
         self._cache["layer_idx"], self._cache["layer"] = layer_idx, blk_new
@@ -869,15 +900,15 @@ class WorkerCoordinator:
     def run_worker_loop(self, state_p: Path) -> None:
         from fitq.convert.ends import work_head_chunks
 
-        idle0, beat_t, idle_sleep = None, time.time(), 0.1
+        idle0, beat_t, idle_sleep = None, time.time(), 0.02
         while True:
             if self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
                 idle0 = None
-                idle_sleep = 0.1
+                idle_sleep = 0.02
                 continue
             if self.work_dense_shards():
                 idle0 = None
-                idle_sleep = 0.1
+                idle_sleep = 0.02
                 continue
             if (not self.a.record_to and self.head_choice not in ("int8row", "exact")
                     and (self.capd / "HEAD.dshards" / "manifest.json").is_file()):
@@ -886,7 +917,7 @@ class WorkerCoordinator:
                                     self.shared_store_cls("HEAD", lead=False), self.capd / "HEAD.dshards",
                                     self.sig, self.log):
                     idle0 = None
-                    idle_sleep = 0.1
+                    idle_sleep = 0.02
                     continue
             pend = sorted({p.name.split(".")[0] for g in ("*.calls.pt", "*.dense.pt") for p in self.capd.glob(g)}
                           if self.capd.exists() and not self.a.record_to else ())
@@ -898,7 +929,7 @@ class WorkerCoordinator:
                 did = self.work_layer(name) or did
             if did:
                 idle0 = None
-                idle_sleep = 0.1
+                idle_sleep = 0.02
                 continue
             dshards_left = any(
                 int(mp.parent.name[1:].split(".")[0]) in self.todo
@@ -931,4 +962,5 @@ class WorkerCoordinator:
                 self.log(f"worker: idle {self.a.idle_exit_min} min, card released (exit 3)")
                 sys.exit(3)
             time.sleep(idle_sleep)
-            idle_sleep = min(1.0, idle_sleep * 2.0)
+            max_sleep = 0.10 if (time.time() - idle0) < 15.0 else 1.0
+            idle_sleep = min(max_sleep, idle_sleep * 1.5)
