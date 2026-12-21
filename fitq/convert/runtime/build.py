@@ -176,16 +176,16 @@ def parse_arch(spec: str) -> tuple[int, int]:
         raise ValueError(f"invalid architecture {spec!r}: expected sm_<major><minor> (e.g. sm_80, sm_86, sm_89, sm_90, sm_120)")
     arch = (int(m.group(1)), int(m.group(2)))
     if not is_supported_arch(arch):
-        raise ValueError(f"unsupported architecture {spec!r}: FITQ requires sm_80 or newer (major >= 8)")
+        raise ValueError(f"unsupported architecture {spec!r}: FITQ requires Volta (sm_70) or Ampere+ (sm_80+, major >= 8)")
     return arch
 
 
 def device_arch() -> tuple:
-    """The visible card's compute capability (sm_80 without one: CPU prebuild default); pre-Ampere (< 8.0) is refused."""
+    """The visible card's compute capability (sm_80 without one: CPU prebuild default); unsupported arches are refused."""
     cc = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else (8, 0)
     if not is_supported_arch(cc):
         raise RuntimeError(
-            f"device capability {cc}: FITQ converter kernels require Ampere or newer (sm_80+, compute capability >= 8.0)"
+            f"device capability {cc}: FITQ converter kernels require Volta (sm_70) or Ampere+ (sm_80+, major >= 8)"
         )
     return cc
 

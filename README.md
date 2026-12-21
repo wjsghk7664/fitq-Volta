@@ -141,6 +141,20 @@ Upstream `Morrowmake/fitq` targets NVIDIA Ampere+ (`sm_80+`) and defaults to `to
 | **`fast keep512`** (`6L / 0.606B`) | 211.6s (`33.0s/L`) | 137.4s (`1.54×`) | **99.3s (`13.0s/L`, `2.54×` steady)** | **13.0s** (`8.8/8.4/8.0s`) | `max|Δ| = 6.7e-7` |
 | **`standard 1x`** (`3L / 0.303B`) | 201.9s (`55–58s/L`) | — | **114.7s (`28–30s/L`, `~2.0×`)** | **28–30s** (`18.4/21.0/20.2s`) | `max|Δ| = 1.17e-9` |
 
+### 4. `v1.0.5+` Real-Hardware Verification on Tesla V100-SXM2-16GB (`Qwen3-0.6B` @ 4.0 bpw)
+
+Measured after merging all 60 upstream commits (`v1.0.5+` / `6d336d2`) on `6× Tesla V100-SXM2-16GB` (`CUDA 12.8`, `PyTorch 2.6.0+cu124`, `--quality fast --effort keep512 --calib-rows 64 --seq-len 1024`, exact FP32 `fitq eval` A8 on 24 held-out docs × 1024 tok):
+
+| Setup (`Qwen3-0.6B` @ 4.0 bpw) | Convert Time | Native TP / `rot_in` | `KL_mean` ↓ | `KL_macro` ↓ | `Worst-Row KL` ↓ | `Top-1` ↑ | `PPL` (`5.157`) | `verify` |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `1× V100` (`--single-node`) | **182.6s** *(vs `208s` in v1.0.2, **−12.2%**)* | `TP=1` (`1024:169, 2048:28`) | — | — | — | — | — | PASS |
+| **`3× V100` (`--single-node`)** | **116.1s** *(**1.57×** vs `1×`)* | `TP=1` (`1024:169, 2048:28`) | **0.05030** *(**−8.1%**)* | **0.04424** | **0.10950** *(**−15.2%**)* | **90.45%** | **5.362 (+3.97%)** | PASS |
+| `3× V100` *(default TP)* | **110.9s** | `TP=1,2,4,8` (`128:56, 1024:141`) | 0.05474 | 0.04787 | 0.12920 | 90.04% | 5.368 (+4.10%) | PASS |
+| `6× V100` (`--single-node`) | **110.3s** *(**1.66×** vs `1×`)* | `TP=1` (`1024:169, 2048:28`) | — | — | — | — | — | PASS |
+
+- **All 7 FITQ 1.0 Codes (`t2`–`t6`)**: **0-bit exact** vs `generic` reference AND **0-bit exact (`0.0e+00` diff)** on the new fused `encode_ldlq_fused` (`encode_tiles_ldlq` + 1-sync `status_acc`) path (`1.51–4.72 M w/s` unit-variance throughput at default `keep`).
+- **Batched FP64 Cholesky Inverse (`64 × 256×256`)**: `35.67 ms → 16.37 ms` (**2.18× speedup**, `rtol ≤ 1e-12` PASS); zero-`nvcc` `prebuilt_complete((7, 0))` verified on a compiler-free V100 host.
+
 ---
 
 ## Upstream Sync (`Morrowmake/fitq` `v1.0.3` – `v1.0.5+`)
