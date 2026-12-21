@@ -36,9 +36,10 @@ class Stream:
     root: one directory for both parities, or {0: DIR0, 1: DIR1} (--stream-dirs). created[p]: the file of parity p
     was made (or resized) by this process, i.e. it held no earlier layer's rows."""
 
-    def __init__(self, root, name: str, ids: torch.Tensor, D: int, dtype):
+    def __init__(self, root, name: str, ids: torch.Tensor, D: int, dtype, *, valid_mask: torch.Tensor | None = None):
         self.roots = {p: Path(root[p] if isinstance(root, dict) else root) for p in (0, 1)}
         self.name, self.ids = name, ids
+        self.valid_mask = valid_mask
         shape = [ids.shape[0], ids.shape[1], D]
         self.nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
         self.created = {p: not self.path(p).exists() or self.path(p).stat().st_size != self.nbytes for p in (0, 1)}
@@ -260,25 +261,31 @@ def is_claimable(claim_path: Path, done_paths) -> bool:
 
 def claim_file(p: Path) -> bool:
     """Claims a task: True when this process holds p (new, held already, or a stale claim taken over), False while
-    another live process holds it. Check and takeover run under an exclusive lock of the directory
-    (<dir>/.claims.lock, fcntl.flock) so two processes that both find a claim stale cannot both take it over
-    concurrently. The claim is written atomically (tmp + rename) so readers never see a partial file."""
+    another live process holds it or if the task directory was removed concurrently by completed-layer cleanup. Check
+    and takeover run under an exclusive lock of the directory (<dir>/.claims.lock, fcntl.flock) so two processes that
+    both find a claim stale cannot both take it over concurrently. The claim is written atomically (tmp + rename) so
+    readers never see a partial file."""
     import fcntl
-    with open(p.parent / ".claims.lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        try:
-            if p.exists():
-                o = claim_owner(p)
-                if o == "me":
-                    return True
-                if o == "busy":
+    try:
+        with open(p.parent / ".claims.lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                if not p.parent.is_dir():
                     return False
-            tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"host": platform.node(), "pid": os.getpid(), "start": proc_start(os.getpid())}))
-            os.replace(tmp, p)
-            return True
-        finally:
-            fcntl.flock(lk, fcntl.LOCK_UN)
+                if p.exists():
+                    o = claim_owner(p)
+                    if o == "me":
+                        return True
+                    if o == "busy":
+                        return False
+                tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps({"host": platform.node(), "pid": os.getpid(), "start": proc_start(os.getpid())}))
+                os.replace(tmp, p)
+                return True
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+    except FileNotFoundError:
+        return False
 
 
 WORKERS_DIR = "workers"   # <work>/workers/<host>.<pid>.json: the run's --worker processes (the pipelined lead's rule)

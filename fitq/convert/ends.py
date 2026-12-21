@@ -41,16 +41,27 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
     n = 0
     use_tc = torch.device(dev).type == "cuda"
 
-    def _accum(chunk: torch.Tensor) -> None:
+    vm_all = getattr(stream, "valid_mask", None)
+
+    def _accum(chunk: torch.Tensor, vm_chunk: torch.Tensor | None = None) -> None:
         nonlocal H, n
         x = arch.final(chunk)
         if use_tc and x.dtype in (torch.bfloat16, torch.float16):
             from fitq.convert.syrk import syrk_gram
             X2 = x.reshape(-1, D)
+            if vm_chunk is not None:
+                X2 = X2[vm_chunk.reshape(-1).to(X2.device, dtype=torch.bool)]
+                if X2.shape[0] == 0:
+                    return
             H.add_(syrk_gram(X2))
             n += int(X2.shape[0])
         else:
-            X = x.reshape(-1, D).double()
+            X = x.reshape(-1, D)
+            if vm_chunk is not None:
+                X = X[vm_chunk.reshape(-1).to(X.device, dtype=torch.bool)]
+                if X.shape[0] == 0:
+                    return
+            X = X.double()
             H += X.T @ X
             n += int(X.shape[0])
 
@@ -58,11 +69,11 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
         from fitq.convert.runtime.streamio import stream_reader
         with stream_reader(stream, parity, bs, dev) as rdr:
             for _i0, _i1, chunk, _h in rdr:
-                _accum(chunk)
+                _accum(chunk, vm_all[_i0:_i1] if vm_all is not None else None)
     else:
         for i in range(0, stream.N, bs):
-            _accum(stream.h[parity][i:i + bs].to(dev))
-    return H, n
+            _accum(stream.h[parity][i:i + bs].to(dev), vm_all[i:i + bs] if vm_all is not None else None)
+    return H, max(1, n)
 
 
 @torch.no_grad()
@@ -333,8 +344,9 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                     store.save(key, got)
             parts.append(got)
     if getattr(a, "save_orig", False):   # the in-memory original basis (A3 read-back check)
-        (Path(a.work_dir) / "orig").mkdir(exist_ok=True)
-        torch.save({"lm_head": torch.cat([p["orig"] for p in parts])}, Path(a.work_dir) / "orig" / "head.pt")
+        from fitq.convert.runtime.atomic import atomic_torch_save
+
+        atomic_torch_save({"lm_head": torch.cat([p["orig"] for p in parts])}, Path(a.work_dir) / "orig" / "head.pt")
     codes, s_row = torch.cat([p["codes"] for p in parts]), torch.cat([p["s"] for p in parts])
     err_num, err_den = sum(p["err_num"] for p in parts), sum(p["err_den"] for p in parts)
     kind = "plain8" if head_choice is None else "plain6" if head_choice == "plain6" else "packed"

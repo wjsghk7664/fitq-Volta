@@ -63,7 +63,7 @@ KV_VALUE_BYTES: dict[str, float] = {
     "fp8": 1.0,
 }
 
-_SIZE_RX = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb|b)?\s*$", re.IGNORECASE)
+_SIZE_RX = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(tib|tb|t|gib|gb|g|mib|mb|m|kib|kb|k|b)?\s*$", re.IGNORECASE)
 _CTX_RX = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(k|m)?\s*$", re.IGNORECASE)
 
 # Default TensorFold CUDA/Metal runtime overhead + prompt-batch scratch.
@@ -96,24 +96,32 @@ def parse_size_bytes(raw: str | int | float, *, default_unit: str = "gib", binar
     if binary_units:
         mult = {
             "b": 1.0,
+            "k": 1024.0,
             "kb": 1024.0,
             "kib": 1024.0,
+            "m": float(MIB),
             "mb": float(MIB),
             "mib": float(MIB),
+            "g": float(GIB),
             "gb": float(GIB),
             "gib": float(GIB),
+            "t": float(2 ** 40),
             "tb": float(2 ** 40),
             "tib": float(2 ** 40),
         }[unit]
     else:
         mult = {
             "b": 1.0,
+            "k": 1e3,
             "kb": 1e3,
             "kib": 1024.0,
+            "m": 1e6,
             "mb": 1e6,
             "mib": float(MIB),
+            "g": float(GB),
             "gb": float(GB),
             "gib": float(GIB),
+            "t": 1e12,
             "tb": 1e12,
             "tib": float(2 ** 40),
         }[unit]
@@ -126,8 +134,33 @@ def parse_gib(raw: str | int | float, *, default_unit: str = "gib") -> float:
 
 
 def parse_vram_gib(raw: str | int | float) -> float:
-    """Parse a GPU VRAM/RAM budget string into GiB (treating both '48GB' and '48GiB' as 48 GiB)."""
+    """Parse a GPU VRAM/RAM budget string into GiB (treating '48G', '48GB', and '48GiB' as 48 GiB)."""
     return parse_size_bytes(raw, default_unit="gib", binary_units=True) / float(GIB)
+
+
+def parse_vram_spec(raw: str | int | float | list[float] | tuple[float, ...]) -> list[float]:
+    """Parse scalar or comma-separated per-card ``--vram`` spec into a list of positive GiB values."""
+    if isinstance(raw, (list, tuple)):
+        vals = [parse_vram_gib(x) for x in raw]
+    elif isinstance(raw, str) and "," in raw:
+        parts = [tok.strip() for tok in raw.split(",")]
+        if not parts or any(not tok for tok in parts):
+            raise ValueError(f"invalid --vram list {raw!r}: empty card entry")
+        vals = [parse_vram_gib(tok) for tok in parts]
+    else:
+        vals = [parse_vram_gib(raw)]
+    if not vals or any(v <= 0.0 or not math.isfinite(v) for v in vals):
+        raise ValueError(f"--vram values must be finite and > 0, got {raw!r}")
+    return vals
+
+
+def is_asymmetric_vram(vram_per_card: list[float] | tuple[float, ...] | None) -> bool:
+    """Return True when ``vram_per_card`` has >= 2 cards with distinct VRAM capacities."""
+    return bool(
+        vram_per_card is not None
+        and len(vram_per_card) > 1
+        and (max(float(v) for v in vram_per_card) - min(float(v) for v in vram_per_card)) > 1e-6
+    )
 
 
 def parse_context(raw: str | int) -> int:
@@ -430,25 +463,10 @@ def has_linear_attention_layers(st: Any = None, cfg_json: dict | None = None) ->
 
 
 def linear_attention_dependency_warning(st: Any = None, cfg_json: dict | None = None) -> str | None:
-    """Return a 1-paragraph advisory if a linear-attention/SSM model is missing ``fla`` or ``causal_conv1d``."""
-    if not has_linear_attention_layers(st=st, cfg_json=cfg_json):
-        return None
-    missing: list[str] = []
-    if not _module_spec_present("fla"):
-        missing.append("flash-linear-attention")
-    if not _module_spec_present("causal_conv1d"):
-        missing.append("causal-conv1d")
-    if not missing:
-        return None
-    missing_str = " and ".join(missing)
-    return (
-        f"Advisory: this model uses linear-attention / recurrent (DeltaNet/KDA/Mamba) layers, "
-        f"and optional fast-kernel package(s) ({missing_str}) are not installed. "
-        f"Conversion still works via PyTorch's reference fallback, which is significantly slower on "
-        f"linear-attention/SSM layers (especially during H_out backward passes, sensitivity probing, "
-        f"and activation capture). For faster conversion, install: "
-        f"pip install flash-linear-attention causal-conv1d"
-    )
+    """Return a 1-line advisory if a linear-attention/SSM/short-conv model is missing ``fla`` or ``causal_conv1d``."""
+    from fitq.convert.runtime.ux import format_fast_kernel_speedup_tip
+
+    return format_fast_kernel_speedup_tip(st=st, cfg_json=cfg_json)
 
 
 def _estimate_recurrent_state_gib_per_seq(
@@ -931,6 +949,255 @@ def weight_budget_bytes_for_vram(
     }
 
 
+def plan_pp_stages(
+    *,
+    vram_per_card: list[float] | tuple[float, ...],
+    n_layers: int,
+    layer_weights_gib: list[float] | tuple[float, ...] | None = None,
+    total_layer_weights_gib: float = 0.0,
+    embed_gib: float = 0.0,
+    vision_vram_gib: float = 0.0,
+    lm_head_gib: float = 0.0,
+    drafter_gib: float = 0.0,
+    kv_spec: dict,
+    context_tokens: int = 4096,
+    users: int = 1,
+    kv_dtype: str = "bf16",
+    reserve_gib: float = 2.0,
+    prompt_rows: int | None = None,
+    runtime_base_gib: float | None = None,
+) -> dict:
+    """Solve an exact minimax DP for contiguous Pipeline-Parallel (PP) layer partitioning across heterogeneous GPUs.
+
+    Placement model:
+      - Stage 0 holds ``embed_tokens`` (+ vision tower when ``vision_vram_gib > 0``).
+      - Final stage holds ``lm_head`` (+ speculative drafter when ``drafter_gib > 0``).
+      - Model-wide KV cache & per-user fixed state split proportionally by each stage's layer count (never replicated).
+      - Runtime scratch + ``reserve_gib`` are budgeted per stage using each card's own ``prompt_rows``.
+    """
+    cards_v = [float(v) for v in vram_per_card]
+    P = len(cards_v)
+    L = int(n_layers)
+    if P < 1 or any(v <= 0.0 or not math.isfinite(v) for v in cards_v):
+        raise ValueError(f"vram_per_card must contain >= 1 positive finite value, got {vram_per_card!r}")
+    if L < 1:
+        raise ValueError(f"n_layers must be >= 1, got {n_layers}")
+    if layer_weights_gib is not None:
+        if len(layer_weights_gib) != L:
+            raise ValueError(f"layer_weights_gib length {len(layer_weights_gib)} != n_layers {L}")
+        lw = [max(0.0, float(x)) for x in layer_weights_gib]
+    else:
+        lw = [max(0.0, float(total_layer_weights_gib)) / float(L)] * L
+
+    # Prefix sums of per-layer weights for O(1) range queries
+    pref = [0.0] * (L + 1)
+    for idx_l, w_l in enumerate(lw):
+        pref[idx_l + 1] = pref[idx_l] + w_l
+
+    # Use conservative prompt_rows across cards for model-wide KV/SWA ring sizing
+    pr_kv = int(prompt_rows) if prompt_rows is not None else max(prompt_rows_for_vram(v) for v in cards_v)
+    kv_all = compute_kv_and_state(
+        kv_spec, context_tokens=context_tokens, users=users, kv_dtype=kv_dtype, cards=1, prompt_rows=pr_kv,
+    )
+    kv_total_gib = float(kv_all["kv_gib_total"])
+    st_total_gib = float(kv_all["state_gib_total"])
+
+    stage_fixed: list[float] = []
+    stage_scratch: list[float] = []
+    stage_pr: list[int] = []
+    stage_ev: list[float] = []
+    stage_hd: list[float] = []
+    for s in range(P):
+        pr_s = int(prompt_rows) if prompt_rows is not None else prompt_rows_for_vram(cards_v[s])
+        base_s = resolve_runtime_base_gib(kv_spec, cards_v[s], explicit=runtime_base_gib)
+        scr_s = runtime_scratch_gib(pr_s, base_gib=base_s)
+        ev_s = (float(embed_gib) + float(vision_vram_gib)) if s == 0 else 0.0
+        hd_s = (float(lm_head_gib) + float(drafter_gib)) if s == P - 1 else 0.0
+        stage_pr.append(pr_s)
+        stage_scratch.append(scr_s)
+        stage_ev.append(ev_s)
+        stage_hd.append(hd_s)
+        stage_fixed.append(float(reserve_gib) + scr_s + ev_s + hd_s)
+
+    min_per_stage = 1 if L >= P else 0
+    INF = float("inf")
+    # dp[s][k] = (peak_util, sum_sq_util) after assigning first k layers to stages 0..s-1
+    dp_cost: list[list[tuple[float, float]]] = [[(INF, INF)] * (L + 1) for _ in range(P + 1)]
+    parent: list[list[int]] = [[-1] * (L + 1) for _ in range(P + 1)]
+    dp_cost[0][0] = (0.0, 0.0)
+
+    for s in range(P):
+        v_s = cards_v[s]
+        fx_s = stage_fixed[s]
+        rem_stages = P - 1 - s
+        max_b = L - rem_stages * min_per_stage
+        min_a = s * min_per_stage
+        for a in range(min_a, max_b + 1):
+            prev_peak, prev_sq = dp_cost[s][a]
+            if not math.isfinite(prev_peak):
+                continue
+            b_lo = a + min_per_stage
+            for b in range(b_lo, max_b + 1):
+                cnt = b - a
+                frac = float(cnt) / float(L)
+                tot_s = fx_s + (pref[b] - pref[a]) + (kv_total_gib + st_total_gib) * frac
+                util_s = tot_s / v_s
+                cand = (max(prev_peak, util_s), prev_sq + util_s * util_s)
+                if cand < dp_cost[s + 1][b]:
+                    dp_cost[s + 1][b] = cand
+                    parent[s + 1][b] = a
+
+    cuts = [0] * (P + 1)
+    cuts[P] = L
+    cur_k = L
+    for s in range(P, 0, -1):
+        prev_k = parent[s][cur_k]
+        if prev_k < 0:
+            raise ValueError(f"unable to partition {L} layers across {P} PP stages")
+        cuts[s - 1] = prev_k
+        cur_k = prev_k
+
+    stages: list[dict] = []
+    partition: list[int] = []
+    for s in range(P):
+        a, b = cuts[s], cuts[s + 1]
+        cnt = b - a
+        partition.append(cnt)
+        frac = float(cnt) / float(L)
+        w_layers = pref[b] - pref[a]
+        kv_s = kv_total_gib * frac
+        st_s = st_total_gib * frac
+        emb_s = float(embed_gib) if s == 0 else 0.0
+        vis_s = float(vision_vram_gib) if s == 0 else 0.0
+        head_s = float(lm_head_gib) if s == P - 1 else 0.0
+        dr_s = float(drafter_gib) if s == P - 1 else 0.0
+        weights_s = w_layers + emb_s + vis_s + head_s
+        used_s = weights_s + kv_s + st_s + dr_s + stage_scratch[s]
+        total_s = used_s + float(reserve_gib)
+        headroom_s = cards_v[s] - total_s
+        stages.append({
+            "stage": s,
+            "vram_gib": round(cards_v[s], 4),
+            "prompt_rows": stage_pr[s],
+            "layers": cnt,
+            "layer_range": [a, b - 1] if cnt > 0 else None,
+            "layer_weights_gib": round(w_layers, 4),
+            "embed_vision_gib": round(emb_s + vis_s, 4),
+            "head_drafter_gib": round(head_s + dr_s, 4),
+            "weights_gib": round(weights_s, 4),
+            "kv_gib": round(kv_s, 4),
+            "state_gib": round(st_s, 4),
+            "drafter_gib": round(dr_s, 4),
+            "runtime_scratch_gib": round(stage_scratch[s], 4),
+            "reserve_gib": round(float(reserve_gib), 4),
+            "used_gib": round(used_s, 4),
+            "total_gib": round(total_s, 4),
+            "headroom_gib": round(headroom_s, 4),
+            "utilization": round(total_s / cards_v[s], 4),
+            "fits": bool(total_s <= cards_v[s] + 1e-6),
+        })
+
+    peak_util = max(st["total_gib"] / st["vram_gib"] for st in stages)
+    return {
+        "parallel": "pp",
+        "cards": P,
+        "vram_per_card_gib": cards_v,
+        "total_vram_gib": round(sum(cards_v), 4),
+        "kv_dtype": kv_all["kv_dtype"],
+        "kv_gib_total": kv_total_gib,
+        "state_gib_total": st_total_gib,
+        "pp_layer_partition": partition,
+        "vllm_pp_layer_partition": ",".join(str(x) for x in partition),
+        "stages": stages,
+        "peak_utilization": round(peak_util, 4),
+        "min_headroom_gib": round(min(st["headroom_gib"] for st in stages), 4),
+        "total_used_gib": round(sum(st["used_gib"] for st in stages), 4),
+        "total_all_cards_gib": round(sum(st["total_gib"] for st in stages), 4),
+        "fits": all(st["fits"] for st in stages),
+    }
+
+
+def weight_budget_bytes_for_pp_vram(
+    *,
+    vram_per_card: list[float] | tuple[float, ...],
+    n_layers: int,
+    kv_spec: dict,
+    context_tokens: int,
+    users: int,
+    kv_dtype: str = "bf16",
+    reserve_gib: float = 2.0,
+    drafter: str | float | None = "none",
+    hidden_size: int = 0,
+    embed_bytes: float = 0.0,
+    lm_head_bytes: float = 0.0,
+    vision_bytes: float = 0.0,
+    vision_vram_bytes: float | None = None,
+    include_vision_vram: bool = False,
+    prompt_rows: int | None = None,
+    runtime_base_gib: float | None = None,
+) -> dict:
+    """Compute maximum total text-weight budget (bytes) fitting heterogeneous PP cards under minimax layer partitioning."""
+    cards_v = [float(v) for v in vram_per_card]
+    P = len(cards_v)
+    if P < 1 or any(v <= 0.0 or not math.isfinite(v) for v in cards_v):
+        raise ValueError(f"--vram values must be > 0, got {vram_per_card!r}")
+    dr_gib = drafter_footprint_gib(drafter, users=users, hidden_size=hidden_size)
+    emb_gib = max(0.0, float(embed_bytes)) / float(GIB)
+    head_gib = max(0.0, float(lm_head_bytes)) / float(GIB)
+    eff_vis_b = float(vision_bytes if vision_vram_bytes is None else vision_vram_bytes)
+    vis_gib = (eff_vis_b / float(GIB)) if include_vision_vram else 0.0
+
+    # Check feasibility at 0 trunk weights first
+    zero_pp = plan_pp_stages(
+        vram_per_card=cards_v, n_layers=n_layers, total_layer_weights_gib=0.0,
+        embed_gib=emb_gib, vision_vram_gib=vis_gib, lm_head_gib=head_gib, drafter_gib=dr_gib,
+        kv_spec=kv_spec, context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
+        reserve_gib=reserve_gib, prompt_rows=prompt_rows, runtime_base_gib=runtime_base_gib,
+    )
+    if not zero_pp["fits"]:
+        max_trunk_gib = 0.0
+        best_pp = zero_pp
+    else:
+        hi = max(0.0, sum(cards_v) - zero_pp["total_all_cards_gib"])
+        lo = 0.0
+        for _ in range(44):
+            mid = 0.5 * (lo + hi)
+            cand = plan_pp_stages(
+                vram_per_card=cards_v, n_layers=n_layers, total_layer_weights_gib=mid,
+                embed_gib=emb_gib, vision_vram_gib=vis_gib, lm_head_gib=head_gib, drafter_gib=dr_gib,
+                kv_spec=kv_spec, context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
+                reserve_gib=reserve_gib, prompt_rows=prompt_rows, runtime_base_gib=runtime_base_gib,
+            )
+            if cand["fits"]:
+                lo = mid
+            else:
+                hi = mid
+        max_trunk_gib = lo
+        best_pp = plan_pp_stages(
+            vram_per_card=cards_v, n_layers=n_layers, total_layer_weights_gib=max_trunk_gib,
+            embed_gib=emb_gib, vision_vram_gib=vis_gib, lm_head_gib=head_gib, drafter_gib=dr_gib,
+            kv_spec=kv_spec, context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
+            reserve_gib=reserve_gib, prompt_rows=prompt_rows, runtime_base_gib=runtime_base_gib,
+        )
+
+    text_weights_budget_gib = (max_trunk_gib + emb_gib + head_gib) if zero_pp["fits"] else -1.0
+    return {
+        "parallel": "pp",
+        "cards": P,
+        "vram_per_card_gib": cards_v,
+        "kv_gib_total": best_pp["kv_gib_total"],
+        "kv_gib_per_card": best_pp["kv_gib_total"] / float(P),
+        "state_gib_total": best_pp["state_gib_total"],
+        "state_gib_per_card": best_pp["state_gib_total"] / float(P),
+        "drafter_gib_per_card": dr_gib,
+        "overhead_per_card_gib": max(st["runtime_scratch_gib"] + st["reserve_gib"] for st in best_pp["stages"]),
+        "vision_vram_gib": vis_gib,
+        "text_weights_budget_gib": text_weights_budget_gib,
+        "text_weights_budget_bytes": text_weights_budget_gib * float(GIB),
+        "pp_plan": best_pp,
+    }
+
+
 # ---------------------------------------------------------------------------------------------------- D4: conversion resources
 def estimate_conversion_resources(
     *,
@@ -1146,7 +1413,8 @@ def estimate_hout_segment(
             if smi:
                 sel: list[str] = [str(g) for g in (gpus or ()) if str(g) in smi]
                 if not sel:
-                    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+                    from fitq.convert.runtime.subprocess_orch import visible_devices_var
+                    cvd = os.environ.get(visible_devices_var())
                     if cvd is not None:
                         sel = [t.strip() for t in cvd.split(",") if t.strip() in smi]
                 if not sel:
@@ -1241,3 +1509,76 @@ def select_hout_row_chunk(
     if free_bytes is None:
         return "off"
     return "off" if free_bytes >= 2 * est_bytes else "auto"
+
+
+def estimate_sens_clean_cache_bytes(
+    model_dir: Path | str,
+    *,
+    max_rows: int = 32,
+    max_tokens: int = 1024,
+) -> int | None:
+    """Estimate FP32 byte size of ``auto_sensitivity`` shared ``clean_cache`` from ``config.json`` (no CUDA/weights)."""
+    import json
+
+    cfg_p = Path(model_dir) / "config.json"
+    if not cfg_p.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    tc = next(
+        (cfg[k] for k in ("text_config", "llm_config", "language_config") if isinstance(cfg.get(k), dict)),
+        cfg,
+    )
+    hidden = tc.get("hidden_size") or cfg.get("hidden_size")
+    n_layers = tc.get("num_hidden_layers") or cfg.get("num_hidden_layers")
+    if not (isinstance(hidden, int) and hidden > 0 and isinstance(n_layers, int) and n_layers > 0):
+        return None
+    from fitq.convert.settings import compute_carry_spec, for_config
+
+    try:
+        st_cfg = for_config(cfg)
+    except Exception:
+        st_cfg = None
+    spec = compute_carry_spec(cfg, st_cfg, int(n_layers))
+    n_apps = int(spec.n_apps) if int(spec.n_apps) > int(n_layers) else int(n_layers)
+    if n_apps == int(n_layers):
+        # Also honor generic / synthetic loop keys (loop_count, loop_repeat, loop_start, loop_end).
+        lc = tc.get("loop_config") if isinstance(tc.get("loop_config"), dict) else (
+            cfg.get("loop_config") if isinstance(cfg.get("loop_config"), dict) else {}
+        )
+        loop_count = next(
+            (v for d in (tc, lc, cfg) for k in ("loop_count", "loop_repeat", "loop_num_passes", "num_passes")
+             if isinstance((v := d.get(k)), int) and not isinstance(v, bool) and v > 1),
+            1,
+        )
+        loop_start = next(
+            (v for d in (tc, lc, cfg) for k in ("loop_layer_index_start", "core_start", "loop_start")
+             if isinstance((v := d.get(k)), int) and not isinstance(v, bool)),
+            None,
+        )
+        loop_end = next(
+            (v for d in (tc, lc, cfg) for k in ("loop_layer_index_end", "core_end", "loop_end")
+             if isinstance((v := d.get(k)), int) and not isinstance(v, bool)),
+            None,
+        )
+        if loop_count > 1:
+            if loop_start is not None and loop_end is not None and loop_end > loop_start:
+                n_apps = int(n_layers) + (loop_count - 1) * (loop_end - loop_start)
+            else:
+                n_apps = int(n_layers) * loop_count
+    hc_mult = max(1, int(spec.hc_mult))
+    if hc_mult == 1:
+        for hk in ("hc_count", "hc_mult", "hyper_connection_expansion_rate", "mhc_n"):
+            v = tc.get(hk) if tc.get(hk) is not None else cfg.get(hk)
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                hc_mult = int(v)
+                break
+    # h000 .. h{n_apps} (width D * hc_mult for non-looped, D for looped/history) + h_final_norm (width D) in FP32 (4 B/elem).
+    eff_width = int(hidden) * (1 if n_apps > int(n_layers) else hc_mult)
+    rows_toks_4 = max(1, int(max_rows)) * max(1, int(max_tokens)) * 4
+    return (int(n_apps + 1) * eff_width + int(hidden)) * rows_toks_4
+

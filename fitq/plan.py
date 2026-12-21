@@ -31,7 +31,7 @@ from fitq.budget.solver import (
     validate_targeting_opts,
 )
 from fitq.format.codes import parse_bits
-from fitq.format.hadamard import validate_tp_safe
+from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max, validate_tp_safe
 
 
 class PlanError(ValueError):
@@ -66,9 +66,11 @@ def add_targeting_arguments(
     g_adv = adv_group if adv_group is not None else p.add_argument_group("Advanced")
 
     g_hw.add_argument("--vram", default=None, metavar="SIZE",
-                      help="Target GPU VRAM per card (e.g. 24GB, 24GiB, 64GiB; bare number = GiB)")
-    g_hw.add_argument("--cards", type=_positive_int_arg, default=1, metavar="N",
-                      help="Number of GPUs to serve on / TP ranks (default: 1; automatically sets --tp-safe N when N > 1)")
+                      help="Target GPU VRAM per card (scalar e.g. 24GB, 64GiB, or comma-separated per-card PP list e.g. 32G,24G or 96G,64G,64G,64G,64G)")
+    g_hw.add_argument("--cards", type=_positive_int_arg, default=None, metavar="N",
+                      help="Number of GPUs to serve on / TP ranks (default: 1, or inferred from comma-separated --vram)")
+    g_hw.add_argument("--parallel", choices=["tp", "pp"], default=None,
+                      help="Multi-GPU parallelism mode: tp (tensor parallel, default for scalar --vram) or pp (pipeline parallel, auto-selected for comma-separated --vram)")
     g_hw.add_argument("--context", default=None, metavar="TOKENS",
                       help="Context length per user (e.g. 32k, 128k, 1M; required with --vram in 'fitq quantize', optional preview menu in 'fitq plan')")
     g_hw.add_argument("--users", type=_positive_int_arg, default=1, metavar="U",
@@ -104,8 +106,11 @@ def add_targeting_arguments(
                        help="Built-in MTP drafting block: keep (default, packed4) | omit")
     g_adv.add_argument("--embedding", choices=list(automap.VALID_EMBEDDING), default="int8row",
                        help="Token embedding storage: int8row (default, per-row int8) | exact (as shipped)")
-    g_adv.add_argument("--tp-safe", type=_positive_int_arg, default=None, metavar="N",
-                       help="Cap column-sharded input Hadamard blocks for TP=N (any integer N >= 1; default: --cards)")
+    g_adv.add_argument("--table", choices=list(automap.VALID_TABLE), default=automap.rules.TABLE_DEFAULT,
+                       help="Host-side lookup table storage (e.g. PLE n-gram tables): int8row (default, recommended for quality) | t4 | t6 | exact")
+    g_adv.add_argument("--single-node", action="store_true",
+                       help="Opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
+                            "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
     g_adv.add_argument("--sensitivity-mode", choices=list(SENSITIVITY_MODES), default=DEFAULT_SENSITIVITY_MODE,
@@ -114,6 +119,9 @@ def add_targeting_arguments(
                        help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR})")
     g_adv.add_argument("--model-settings", default=None, metavar="FILE",
                        help="Optional explicit model settings JSON path")
+    g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
+                       help="Restrict allowed Option-2 widths for a role (repeatable, e.g. --role-widths experts=4,t6 "
+                            "--role-widths attn=8; roles: experts, mlp, attn, linear_attn, shared, lm_head)")
     # Hidden backward-compatible flag (inferred automatically from --quality max / --sensitivity)
     p.add_argument("--alloc", choices=list(automap.VALID_ALLOC), default=None, help=argparse.SUPPRESS)
 
@@ -121,17 +129,51 @@ def add_targeting_arguments(
 def parse_targeting_options(a: argparse.Namespace) -> dict:
     """Parse and validate shared targeting options into normalized numeric values."""
     context_explicit = a.context is not None
+    vram_per_card: list[float] | None = None
     try:
-        vram_gib = mem.parse_vram_gib(a.vram) if a.vram is not None else None
+        if a.vram is not None:
+            vram_list = mem.parse_vram_spec(a.vram)
+            if len(vram_list) > 1:
+                vram_per_card = vram_list
+                vram_gib = float(sum(vram_list) / len(vram_list))
+            else:
+                vram_gib = float(vram_list[0])
+        else:
+            vram_gib = None
         reserve_gib = mem.parse_vram_gib(a.reserve)
         context_tokens = mem.parse_context(a.context) if context_explicit else 4096
         mem.drafter_footprint_gib(a.drafter)
+        role_widths = automap.rules.parse_role_widths(getattr(a, "role_widths", None))
     except ValueError as e:
         raise PlanError(str(e)) from None
 
-    cards = int(a.cards)
+    cards_raw = getattr(a, "cards", None)
+    if vram_per_card is not None:
+        if cards_raw is not None and int(cards_raw) != len(vram_per_card):
+            raise PlanError(
+                f"--cards {cards_raw} does not match {len(vram_per_card)} entries in --vram {a.vram!r}"
+            )
+        cards = len(vram_per_card)
+    else:
+        cards = int(cards_raw) if cards_raw is not None else 1
+
+    raw_par = getattr(a, "parallel", None)
+    if raw_par is None:
+        parallel = "pp" if (vram_per_card is not None and len(vram_per_card) > 1) else "tp"
+    else:
+        parallel = str(raw_par).strip().lower()
+    if parallel == "tp" and mem.is_asymmetric_vram(vram_per_card):
+        raise PlanError(
+            f"asymmetric --vram {a.vram!r} requires --parallel pp "
+            "(cannot use --parallel tp with heterogeneous card VRAM capacities)"
+        )
+    if parallel == "pp" and vram_per_card is None and vram_gib is not None:
+        vram_per_card = [float(vram_gib)] * cards
+
     users = int(a.users)
-    tp_safe = int(a.tp_safe) if a.tp_safe is not None else cards
+    single_node = bool(getattr(a, "single_node", False))
+    rot_in_sharded_max = None if single_node else DEFAULT_SHARDED_ROT_IN_MAX
+    tp_safe = 1
     quality_explicit = a.quality is not None
     eff_quality = str(a.quality) if quality_explicit else "max"
 
@@ -146,6 +188,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
 
     return {
         "vram_gib": vram_gib,
+        "vram_per_card": vram_per_card,
+        "parallel": parallel,
         "cards": cards,
         "context_tokens": context_tokens,
         "context_explicit": context_explicit,
@@ -161,7 +205,10 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "vision": a.vision,
         "mtp": a.mtp,
         "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
+        "table": str(getattr(a, "table", automap.rules.TABLE_DEFAULT) or automap.rules.TABLE_DEFAULT),
         "tp_safe": tp_safe,
+        "rot_in_sharded_max": rot_in_sharded_max,
+        "single_node": single_node,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,
         "sensitivity_mode": str(getattr(a, "sensitivity_mode", DEFAULT_SENSITIVITY_MODE) or DEFAULT_SENSITIVITY_MODE),
@@ -170,6 +217,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
         "allow_lowbit": bool(getattr(a, "allow_lowbit", False)),
+        "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
     }
 
 
@@ -243,6 +291,8 @@ def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int,
         "format": "fitq-plan-menu/1",
         "model": str(model_path),
         "vram_gib": opts["vram_gib"],
+        "vram_per_card": opts.get("vram_per_card"),
+        "parallel": opts.get("parallel", "tp"),
         "cards": opts["cards"],
         "users": opts["users"],
         "kv_dtype": opts["kv_dtype"],
@@ -253,8 +303,13 @@ def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int,
 
 def format_context_menu(menu: dict) -> str:
     """Render a plain-English multi-context tradeoff table for ``fitq plan --vram`` without ``--context``."""
+    v_cards = menu.get("vram_per_card")
+    if v_cards and menu.get("parallel") == "pp":
+        v_desc = f"--vram {','.join(f'{v:g}' for v in v_cards)} GiB (PP, {menu['cards']} card(s))"
+    else:
+        v_desc = f"--vram {menu['vram_gib']:g} GiB x {menu['cards']} card(s)"
     lines = [
-        f"FITQ Context Tradeoff Menu (--vram {menu['vram_gib']:g} GiB x {menu['cards']} card(s), "
+        f"FITQ Context Tradeoff Menu ({v_desc}, "
         f"users={menu['users']}, kv={menu['kv_dtype']}, reserve={menu['reserve_gib']:g} GiB)",
         "=" * 84,
         f"  {'Context':>8s} | {'Disk GB':>8s} | {'Weights/GPU':>11s} | {'KV+State/GPU':>12s} | {'Trunk bpw':>9s} | Notes",
@@ -344,8 +399,28 @@ def format_plan_table(plan: dict) -> str:
         f"  {'  Runtime + prompt scratch:':30s} {sv['runtime_scratch_gib']:7.2f} GiB",
         f"  {'  Safety reserve:':30s} {sv['reserve_gib']:7.2f} GiB",
         f"  {'  Total VRAM per card:':30s} {sv['total_per_card_gib']:7.2f} GiB  (active usage {sv['used_per_card_gib']:.2f} GiB)",
+    ]
+    if s.get("parallel") == "pp" and s.get("pp_stages"):
+        pp_st = s["pp_stages"]
+        lines.extend([
+            "-" * 74,
+            f"  Pipeline-Parallel (PP) Stage Plan ({len(pp_st)} card(s), peak util {sv.get('peak_utilization', 0.0) * 100:.1f}%):",
+            f"  {'Stage':>5s} | {'VRAM':>7s} | {'Layers':>12s} | {'Weights':>8s} | {'KV+St':>7s} | {'Total':>8s} | {'Free':>7s}",
+            "  " + "-" * 70,
+        ])
+        for st_r in pp_st:
+            lr = st_r["layer_range"]
+            lr_s = f"{lr[0]}..{lr[1]} ({st_r['layers']})" if lr is not None else "0 (0)"
+            kv_st_s = float(st_r["kv_gib"]) + float(st_r["state_gib"])
+            lines.append(
+                f"  {st_r['stage']:5d} | {st_r['vram_gib']:5.1f}Gi | {lr_s:>12s} | "
+                f"{st_r['weights_gib']:6.2f}Gi | {kv_st_s:5.2f}Gi | {st_r['total_gib']:6.2f}Gi | {st_r['headroom_gib']:5.2f}Gi"
+            )
+        lines.append(f"  VLLM_PP_LAYER_PARTITION={s['vllm_pp_layer_partition']}")
+    tp_mode = "--single-node (uncapped)" if s.get("rot_in_sharded_max") is None else f"default multi-node (cut rot_in<={s['rot_in_sharded_max']})"
+    lines.extend([
         "-" * 74,
-        f"  {'Native TP compatibility:':30s} {tp_str}  (--tp-safe {s['tp_safe']})",
+        f"  {'Native TP compatibility:':30s} {tp_str}  ({tp_mode})",
         f"  {'Active read / token (1u / 8u):':30s} {s['active_read_gb_1u']:.2f} GB / {s['active_read_gb_8u']:.2f} GB",
         "-" * 74,
         "  Estimated conversion-time resources (calculated):",
@@ -353,7 +428,7 @@ def format_plan_table(plan: dict) -> str:
         f"  {'  Peak GPU VRAM:':30s} ~{ce['estimated_gpu_vram_gib']:.1f} GiB  (auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})",
         f"  {'  Transient scratch disk:':30s} ~{ce['estimated_scratch_disk_gb']:.1f} GB",
         "=" * 74,
-    ]
+    ])
     return "\n".join(lines)
 
 
@@ -421,17 +496,20 @@ def _fetch_hf_headers_only(repo_id: str) -> Path:
         if not tensors:
             raise ValueError("safetensors metadata returned 0 tensors")
 
+        from fitq.convert.runtime.atomic import atomic_write_bytes, atomic_write_json
+
         cfg_src = Path(hf_hub_download(repo_id=repo_id, filename="config.json"))
-        (out_dir / "config.json").write_bytes(cfg_src.read_bytes())
+        atomic_write_bytes(out_dir / "config.json", cfg_src.read_bytes())
         for opt_name in ("hf_quant_config.json", "quantize_config.json", "tokenizer_config.json"):
             try:
                 opt_src = Path(hf_hub_download(repo_id=repo_id, filename=opt_name))
-                (out_dir / opt_name).write_bytes(opt_src.read_bytes())
+                atomic_write_bytes(out_dir / opt_name, opt_src.read_bytes())
             except Exception:
                 pass
-        (out_dir / ".fitq_safetensors_headers.json").write_text(
-            json.dumps({"repo_id": repo_id, "tensors": tensors}, sort_keys=True),
-            encoding="utf-8",
+        atomic_write_json(
+            out_dir / ".fitq_safetensors_headers.json",
+            {"repo_id": repo_id, "tensors": tensors},
+            sort_keys=True,
         )
         return out_dir
     except Exception as e:

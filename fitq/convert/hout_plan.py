@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms
 from fitq.convert.runner import (
@@ -30,7 +31,7 @@ from fitq.convert.runtime.streamio import (
     _mem_available as _streamio_mem_available,
 )
 from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
-from fitq.convert.sources import file_sha256, ids_sha256, pathfree
+from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, pathfree
 from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256
 
 BUILDER = "fitq.convert.hout"
@@ -207,7 +208,7 @@ def _seg_grad_window(arch, n_layers_seg: int, seq_len: int, dev, max_window: int
     if d.type != "cuda" or not torch.cuda.is_available():
         return m
     try:
-        free_vram, _ = torch.cuda.mem_get_info(d)
+        free_vram, _ = _cap_mem_get_info(d)
         cached_free = max(0, int(torch.cuda.memory_reserved(d)) - int(torch.cuda.memory_allocated(d)))
     except Exception:
         return m
@@ -315,7 +316,7 @@ def _layer_needs_dense_hout(arch, layer_idx: int, wm_groups: dict[str, str] | No
 
 
 def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int, labels: int,
-                  kl_mask: torch.Tensor | None = None) -> None:
+                  kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
     """the finished blocks tile the rows 0..N-1 of `ids` in order, with one model / seed / label rule / file list"""
     N, S = ids.shape
     r0 = 0
@@ -344,6 +345,11 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
         if kl_mask is not None and m.get("kl_mask_sha256") is not None:
             if m["kl_mask_sha256"] != _kl_mask_sha256(kl_mask[r0:r0 + m["rows"]]):
                 raise HoutError(f"{p}: kl_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of kl_mask")
+        if valid_mask is not None:
+            sub_vm = valid_mask[r0:r0 + m["rows"]]
+            want_vm_sha = None if bool(sub_vm.all().item()) else _mask_sha256(sub_vm)
+            if m.get("valid_mask_sha256") != want_vm_sha:
+                raise HoutError(f"{p}: valid_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of valid_mask")
         r0 += m["rows"]
     if r0 != N:
         raise HoutError(f"blocks cover rows 0..{r0 - 1}, the text has {N}")
@@ -403,7 +409,7 @@ def _merge_files(out: Path, jobs: list, procs: int, done) -> None:
 
 
 def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int, labels: int,
-                     kl_mask: torch.Tensor | None = None) -> None:
+                     kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
     N, S = ids.shape
     sig = {k: mans[0]["signature"][k] for k in ("builder", "version", "model", "seq_len", "seed")}
     sig.update(text=dict(text), rows=N, rows_sha256=ids_sha256(ids))
@@ -425,11 +431,17 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
             if kl_mask is not None
             else hashlib.sha256(":".join(m["kl_mask_sha256"] for m in mans).encode()).hexdigest()
         )
+    if valid_mask is not None and not bool(valid_mask.all().item()):
+        sig["valid_mask_sha256"] = man["valid_mask_sha256"] = _mask_sha256(valid_mask)
+    elif any(m.get("valid_mask_sha256") is not None for m in mans):
+        sig["valid_mask_sha256"] = man["valid_mask_sha256"] = hashlib.sha256(
+            ":".join(str(m.get("valid_mask_sha256") or "") for m in mans).encode()
+        ).hexdigest()
     _atomic_json(out / "manifest.json", man)
 
 
 def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
-          procs: int = 1, kl_mask: torch.Tensor | None = None) -> Path:
+          procs: int = 1, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> Path:
     """Sum K finished row-block builds into ``out_dir`` in block order."""
     out = Path(out_dir)
     ids = ids.cpu().contiguous()
@@ -439,12 +451,13 @@ def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, lo
         if not mp.exists():
             raise HoutError(f"{p}: not a finished statistics build (no manifest.json)")
         mans.append(json.loads(mp.read_text()))
-    _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask)
+    _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask)
     out.mkdir(parents=True, exist_ok=True)
     files = {}
     _merge_files(out, [(n, parts, [m["files"][n] for m in mans]) for n in sorted(mans[0]["files"])], procs,
                  lambda n, sha: files.__setitem__(n, sha))
-    _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed, labels, kl_mask=kl_mask)
+    _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed, labels,
+                     kl_mask=kl_mask, valid_mask=valid_mask)
     log(f"hout: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
     return out
 
@@ -470,7 +483,7 @@ def _is_stub(fp: Path) -> bool:
 def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
                  works: list | None = None, consume: bool = False, poll_sec: float = 60.0,
                  budget_min: float | None = None, stop_file=None, procs: int = 1,
-                 kl_mask: torch.Tensor | None = None) -> Path:
+                 kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> Path:
     """Streaming merge while row blocks are still building (optionally stubbing consumed block files)."""
     out = Path(out_dir)
     parts = [Path(p) for p in parts]
@@ -515,14 +528,14 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
         mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
                 for p in parts]
         if all(m is not None for m in mans):
-            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask)
+            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask)
             if set(mans[0]["files"]) - set(fol["merged"]):
                 continue
             for n in mans[0]["files"]:
                 if fol["used"][n] != [m["files"][n] for m in mans]:
                     raise HoutError(f"{n}: merged from block files whose sha256 differ from the blocks' manifests")
             _merged_manifest(out, mans, {n: fol["merged"][n] for n in sorted(mans[0]["files"])}, ids, text, seed, labels,
-                             kl_mask=kl_mask)
+                             kl_mask=kl_mask, valid_mask=valid_mask)
             log(f"hout follow: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
             return out
         if stop_file is not None and Path(stop_file).exists():
@@ -554,8 +567,11 @@ def _resolve_chunk_dir(a) -> Path | None:
     if a.chunk_dir is not None:
         return Path(a.chunk_dir)
     if Path("/dev/shm").is_dir():
+        from fitq.convert.runtime.ux import make_fitq_shm_dir
+
         wk = Path(a.work) if a.work is not None else Path(a.out) / "work"
-        return Path("/dev/shm") / f"hout-{hashlib.sha256(str(wk.resolve()).encode()).hexdigest()[:12]}"
+        tag = hashlib.sha256(str(wk.resolve()).encode()).hexdigest()[:12]
+        return make_fitq_shm_dir("hout", tag)
     return None
 
 
@@ -579,7 +595,7 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
         if cond:
             log(f"hout: --segment auto -> 1 ({reason})")
             return 1
-    free_bytes, _ = torch.cuda.mem_get_info(torch.device(arch.dev))
+    free_bytes, _ = _cap_mem_get_info(torch.device(arch.dev))
     layer_bytes, hout_acc_bytes, max_gram_dim = estimate_hout_segment_terms(
         arch, blk=BLK, experts=str(getattr(a, "experts", "off")),
     )
@@ -593,6 +609,24 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
         f"est {per_layer_est / 2 ** 30:.2f} GiB/layer [weights {layer_bytes / 2 ** 30:.2f} + "
         f"H_out {hout_acc_bytes / 2 ** 30:.2f}], peak Gram scratch {peak_scratch / 2 ** 30:.2f} GiB)")
     return seg
+
+
+def _auto_chunk_budget_bytes(avail: int, mem_div: int, chunk_dir) -> int:
+    """Headroom-aware host-RAM budget for automatic H_out row chunking.
+
+    Preserves the conservative ``25%`` cap on small (<= 32 GiB) hosts while letting large-RAM
+    machines use up to ``min(55% of available, available - 24 GiB)`` instead of spilling to NVMe.
+    Still capped by 75% of free ``/dev/shm`` when ``chunk_dir is None``.
+    """
+    div = max(1, int(mem_div))
+    raw_cap = max(avail // 4, min(int(avail * 0.55), avail - (24 << 30)))
+    budget = raw_cap // div
+    if chunk_dir is None and Path("/dev/shm").is_dir():
+        try:
+            budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // div)
+        except OSError:
+            pass
+    return budget
 
 
 def chunk_plan(
@@ -628,12 +662,7 @@ def chunk_plan(
                 if a.chunk_mem_gib is not None:
                     budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
                 elif avail:
-                    budget = (avail // 4) // mem_div
-                    if a.chunk_dir is None and Path("/dev/shm").is_dir():
-                        try:
-                            budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // mem_div)
-                        except OSError:
-                            pass
+                    budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
                 else:
                     budget = None
                 if budget is not None and n_rows * per_row_seg <= budget:
@@ -651,12 +680,7 @@ def chunk_plan(
         if a.chunk_mem_gib is not None:
             budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
         elif avail:
-            budget = (avail // 4) // mem_div
-            if a.chunk_dir is None and Path("/dev/shm").is_dir():
-                try:
-                    budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // mem_div)
-                except OSError:
-                    pass
+            budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
         else:
             log("hout: no memory figure (no /proc/meminfo, no --chunk-mem-gib): one pass, work files in --work")
             return None, None

@@ -63,6 +63,8 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "hx_syav_fused": ("enc/syav_fused.cu", []),
     "hx_pmsplit_q2_fused": ("enc/pmsplit_q2_fused.cu", []),
 }
+# NVIDIA-only >64 KiB SMEM fused kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
+CUDA_ONLY_KERNELS = frozenset({"hx_syav_fused", "hx_pmsplit_q2_fused"})
 # Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
 # pre-Ampere architectures never build, load or sign them.
 ARCH_KERNELS = {
@@ -90,8 +92,17 @@ def kernel_entry(name: str) -> tuple:
     return KERNELS[name] if name in KERNELS else ARCH_KERNELS[name][:2]
 
 
+def runtime_kernels() -> list[str]:
+    """Names of KERNELS supported on the active backend (filters CUDA-only fused kernels on HIP)."""
+    if is_hip():
+        return [n for n in KERNELS if n not in CUDA_ONLY_KERNELS]
+    return list(KERNELS)
+
+
 def arch_kernels(arch: tuple) -> list:
     """Names of the ARCH_KERNELS built for compute capability `arch`."""
+    if is_hip():
+        return []
     t = tuple(arch)
     return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs or (n == "hx_pmsplit_sm12x" and is_supported_arch(t))]
 
@@ -115,12 +126,43 @@ def is_supported_arch(arch: tuple[int, int]) -> bool:
     )
 
 
+def is_hip() -> bool:
+    """True when running on AMD ROCm / HIP PyTorch."""
+    return bool(getattr(torch.version, "hip", None))
+
+
+def check_hip_wave32() -> None:
+    """Refuse AMD CDNA Wave64 (warpSize != 32) GPUs loudly before building or launching Wave32 HIP encoders."""
+    if is_hip() and torch.cuda.is_available():
+        dev = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(dev)
+        ws = getattr(props, "warp_size", None)
+        if ws is not None and int(ws) != 32:
+            gcn = str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip() or "unknown"
+            raise RuntimeError(
+                f"FITQ ROCm/HIP encoders require Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), "
+                f"but device {dev} ({gcn}) reports warp_size={ws} (CDNA Wave64 GPUs are not supported)"
+            )
+
+
+def rocm_arch() -> str:
+    """Return the visible AMD GCN/RDNA target arch (e.g. 'gfx1201')."""
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        gcn = str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip()
+        if gcn:
+            return gcn
+    return os.environ.get("FITQ_ROCM_ARCH", "gfx1201").split(":")[0].strip()
+
+
 def arch_suffix(arch: tuple[int, int]) -> str:
     """Build directory / module suffix for compute capability ``arch`` (sm_80 keeps '' for backwards compatibility)."""
+    if is_hip():
+        return rocm_arch()
     arch = tuple(arch)
     if not is_supported_arch(arch):
         raise RuntimeError(
-            f"unsupported CUDA compute capability {arch}: FITQ kernels require Ampere or newer (sm_80+, major >= 8)"
+            f"unsupported CUDA compute capability {arch}: FITQ kernels require Volta (sm_70) or Ampere+ (sm_80+, major >= 8)"
         )
     return ARCHS.get(arch, f"sm{arch[0]}{arch[1]}")
 
@@ -149,13 +191,31 @@ def device_arch() -> tuple:
 
 
 def cuda_home() -> str:
-    """Resolve CUDA toolkit root portably:
-    1. $CUDA_HOME
-    2. torch.utils.cpp_extension.CUDA_HOME
-    3. parent of shutil.which('nvcc')
-    4. /usr/local/cuda
-    5. optional fitq.site.value('cuda_home') fallback
-    Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+    """Resolve CUDA (or ROCm when running on HIP) toolkit root portably."""
+    if is_hip():
+        for env_key in ("ROCM_HOME", "ROCM_PATH"):
+            v = os.environ.get(env_key)
+            if v and Path(v).is_dir():
+                return v
+        try:
+            from torch.utils import cpp_extension
+            rh = getattr(cpp_extension, "ROCM_HOME", None)
+            if rh and Path(rh).is_dir():
+                os.environ["ROCM_HOME"] = str(rh)
+                return str(rh)
+        except Exception:
+            pass
+        hipcc = shutil.which("hipcc")
+        if hipcc:
+            cand = Path(hipcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["ROCM_HOME"] = str(cand)
+                return str(cand)
+        default_rocm = Path("/opt/rocm")
+        if default_rocm.is_dir():
+            os.environ["ROCM_HOME"] = str(default_rocm)
+            return str(default_rocm)
+        raise RuntimeError("ROCm toolkit not found: set ROCM_HOME or ensure hipcc is on PATH")
     env_home = os.environ.get("CUDA_HOME")
     if env_home:
         return env_home
@@ -190,6 +250,34 @@ def cuda_home() -> str:
     )
 
 
+# Headers torch's HIP extensions need, relative to a ROCm include root; a partial distro ROCm install
+# (e.g. /opt/rocm without rocThrust / hipSOLVER) may lack some, supplied via $FITQ_ROCM_INCLUDE.
+ROCM_NEED_HEADERS = ("thrust/complex.h", "hipsparse/hipsparse.h", "rocsolver/rocsolver.h", "rocrand/rocrand.h")
+
+
+def rocm_extra_includes() -> list[str]:
+    """Extra include dirs for ROCm builds when the system ROCm tree omits optional headers.
+
+    Set ``$FITQ_ROCM_INCLUDE`` (``os.pathsep``-separated include roots); ``~/.cache/fitq/rocm-ext/opt/rocm/include``
+    is also checked as a fallback. Passed via ``$CPATH`` rather than ``extra_include_paths`` because torch's
+    hipify step rewrites headers in ``extra_include_paths`` in place."""
+    rh = Path(cuda_home()) / "include"
+    missing = [h for h in ROCM_NEED_HEADERS if not (rh / h).is_file()]
+    if not missing:
+        return []
+    env_roots = os.environ.get("FITQ_ROCM_INCLUDE", "")
+    if env_roots.strip():
+        roots = [Path(p).expanduser() for p in env_roots.split(os.pathsep) if p.strip()]
+    else:
+        roots = [Path.home() / ".cache" / "fitq" / "rocm-ext" / "opt" / "rocm" / "include"]
+    out: list[str] = []
+    for h in missing:
+        for r in roots:
+            if (r / h).is_file() and str(r) not in out:
+                out.append(str(r))
+    return out
+
+
 def prefix_map() -> list:
     """[(path prefix of this machine, neutral prefix)] for MAP's roots, each also by its real path, shortest first:
     gcc applies the LAST matching -ffile-prefix-map, so a path inside the package becomes /fitq/convert/..., not the home prefix."""
@@ -205,8 +293,10 @@ def prefix_map() -> list:
 
 
 def flags(name: str, arch: tuple, pmap: list) -> tuple:
-    """(host C++ flags, nvcc flags) of kernel `name` for `arch` with the prefix map `pmap`."""
+    """(host C++ flags, nvcc/hipcc flags) of kernel `name` for `arch` with the prefix map `pmap`."""
     host = [f"-ffile-prefix-map={old}={new}" for old, new in pmap]
+    if is_hip():
+        return host, [*NVCC, f"--offload-arch={rocm_arch()}", *host, *kernel_entry(name)[1]]
     return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *(x for h in host for x in ("-Xcompiler", h)),
                   *kernel_entry(name)[1]]
 
@@ -261,13 +351,13 @@ def build_dir(name: str, arch: tuple = (8, 0)) -> Path:
 
 
 def prebuilt_complete(arch: tuple[int, int] | None = None) -> bool:
-    """True when every required CUDA extension for ``arch`` has a matching prebuilt ``.so`` and ``BUILT.json``."""
+    """True when every required CUDA/HIP extension for ``arch`` has a matching prebuilt ``.so`` and ``BUILT.json``."""
     try:
         target = device_arch() if arch is None else tuple(arch)
-        if not is_supported_arch(target):
+        if not is_hip() and not is_supported_arch(target):
             return False
         suffix = arch_suffix(target)
-        for name in (*KERNELS.keys(), *arch_kernels(target)):
+        for name in (*runtime_kernels(), *arch_kernels(target)):
             mod = f"{name}_{suffix}" if suffix else name
             bd = build_dir(name, target)
             if not ((bd / f"{mod}.so").is_file() and _stamp_matches(bd / STAMP)):
@@ -280,18 +370,25 @@ def prebuilt_complete(arch: tuple[int, int] | None = None) -> bool:
 def stamp() -> dict:
     """What a built .so depends on beyond its directory name (source sha + flag recipe): the torch / CUDA / Python
     it was built against."""
-    return {"torch": torch.__version__, "cuda": torch.version.cuda, "python": list(sys.version_info[:2])}
+    out = {"torch": torch.__version__, "cuda": torch.version.cuda, "python": list(sys.version_info[:2])}
+    if is_hip():
+        out["hip"] = torch.version.hip
+    return out
 
 
 def load(name: str, arch: tuple | None = None):
     """The compiled extension `name` for `arch` (default: the visible device's): a prebuilt one (its .so and a
     BUILT.json equal to `stamp()`) is imported directly, otherwise built first; errors are raised, never swallowed.
     A visible card must match `arch`."""
+    if is_hip():
+        check_hip_wave32()
+        if name in CUDA_ONLY_KERNELS:
+            raise RuntimeError(f"{name}: NVIDIA CUDA-only kernel (not supported on AMD ROCm / HIP)")
     dev = device_arch()
     arch = dev if arch is None else tuple(arch)
     if not is_supported_arch(arch):
         raise RuntimeError(
-            f"{name}: architecture {arch}, FITQ converter kernels require Ampere or newer (sm_80+, major >= 8)"
+            f"{name}: architecture {arch}, FITQ converter kernels require Volta (sm_70) or Ampere+ (sm_80+, major >= 8)"
         )
     if torch.cuda.is_available() and arch != dev:
         raise RuntimeError(f"{name}: build for sm_{arch[0]}{arch[1]} requested on a device of capability {dev}")
@@ -333,7 +430,10 @@ def load(name: str, arch: tuple | None = None):
                     return ext
                 from torch.utils import cpp_extension
 
-                cpp_extension.CUDA_HOME = cuda_home()
+                if is_hip():
+                    cpp_extension.ROCM_HOME = cuda_home()
+                else:
+                    cpp_extension.CUDA_HOME = cuda_home()
                 path_parts = os.environ.get("PATH", "").split(":")
                 bindir = str(Path(sys.executable).parent)
                 if bindir and bindir not in path_parts:
@@ -347,6 +447,11 @@ def load(name: str, arch: tuple | None = None):
                     pass
                 os.environ["PATH"] = ":".join(p for p in path_parts if p)
                 host, cuda = flags(name, arch, prefix_map())
+                extra_includes = rocm_extra_includes() if is_hip() else []
+                if extra_includes:
+                    # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
+                    existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
+                    os.environ["CPATH"] = os.pathsep.join([*extra_includes, *(p for p in existing if p not in extra_includes)])
                 try:
                     ext = cpp_extension.load(name=mod, sources=[str(HERE / src)], extra_cflags=host, extra_cuda_cflags=cuda,
                                              build_directory=str(build), verbose=False)
@@ -365,7 +470,7 @@ def load(name: str, arch: tuple | None = None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="prebuild the converter's CUDA extensions")
     ap.add_argument("--arch", default=None,
-                    help="architecture to build (e.g. sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, any sm_>=80, or 'all'; "
+                    help="architecture to build (e.g. sm_70, sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, any sm_>=80, or 'all'; "
                          "default: the visible card's, sm_80 without one)")
     a = ap.parse_args(argv)
     if a.arch is None:
@@ -378,9 +483,10 @@ def main(argv=None):
         except ValueError as e:
             ap.error(str(e))
     for arch in archs:
-        for n in [*KERNELS, *arch_kernels(arch)]:
+        arch_label = rocm_arch() if is_hip() else f"sm_{arch[0]}{arch[1]}"
+        for n in [*runtime_kernels(), *arch_kernels(arch)]:
             load(n, arch)
-            print(f"built {n} sm_{arch[0]}{arch[1]}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
+            print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
                   flush=True)
 
 

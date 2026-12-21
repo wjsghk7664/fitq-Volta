@@ -91,6 +91,8 @@ def packing_seconds() -> float:
 def _power_cap_w(device) -> float | None:
     if torch.device(device).type != "cuda" or not torch.cuda.is_available():
         return None
+    if getattr(torch.version, "hip", None):
+        return None
     p = torch.cuda.get_device_properties(torch.device(device))
     if getattr(p, "pci_domain_id", None) is None or getattr(p, "pci_bus_id", None) is None:
         return None

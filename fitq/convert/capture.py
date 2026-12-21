@@ -23,6 +23,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+from fitq.convert.expert_upload import expert_to_device
+from fitq.convert.runner import wide_fp64_to_host
 from fitq.convert.runtime.compat import mm_f32
 
 
@@ -60,8 +62,21 @@ class HessianHooks:
         # --position-weights (fitq.convert.posw): sqrt of the per-token weights of the current call, flattened in the input's
         # row order [batch * seq]; None = unweighted (the decided recipe, unchanged arithmetic)
         self.w: torch.Tensor | None = None
+        # Optional bool[B, S] (or [B*S]) valid-token mask for right-padded single-doc calibration; None = all valid
+        self.valid_mask: torch.Tensor | None = None
         self.on = True   # False: a forward call the statistics must not see (the fused correction pass on x~)
         self.handles = [m.register_forward_hook(self._hook(n)) for n, m in self.lin.items()]
+
+    def _resolve_valid_mask(self, x: torch.Tensor, X: torch.Tensor, name: str) -> torch.Tensor | None:
+        if self.valid_mask is None:
+            return None
+        vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+        if vm.numel() == X.shape[0]:
+            return vm
+        k = X.shape[0] // max(vm.numel(), 1)
+        if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
+            return vm.repeat_interleave(k)
+        raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
 
     def _set(self, name: str, lead: str):
         if name in self._call or (name in self.leader and self.leader[name] != lead):
@@ -75,7 +90,13 @@ class HessianHooks:
             if not self.on:
                 return
             x = inp[0]
-            if x.dim() >= 3:
+            if self.valid_mask is not None:
+                n_act = int(self.valid_mask.reshape(-1).bool().sum().item())
+                if x.dim() >= 3:
+                    self._call_tok_3d = max(self._call_tok_3d, n_act)
+                elif x.dim() == 2:
+                    self._call_tok_2d = max(self._call_tok_2d, n_act)
+            elif x.dim() >= 3:
                 self._call_tok_3d = max(self._call_tok_3d, int(x.shape[0] * x.shape[1]))
             elif x.dim() == 2:
                 self._call_tok_2d = max(self._call_tok_2d, int(x.shape[0]))
@@ -85,24 +106,44 @@ class HessianHooks:
             self._seen.append((x, name))
             self._set(name, name)
             X = x.reshape(-1, x.shape[-1])
-            if self.w is not None:
-                w = self.w
-                if w.numel() != X.shape[0]:
-                    # several rows per token in token-major order (an input [B, S, k, d] whose first two dims are the
-                    # call's rows and positions, e.g. hyper-connection streams): every row of token t weighs w_t
-                    k = X.shape[0] // max(w.numel(), 1)
-                    if x.dim() < 3 or x.shape[0] * x.shape[1] != w.numel() or k * w.numel() != X.shape[0]:
-                        raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {w.numel()} position "
-                                           f"weights (a linear whose input is not rows of tokens)")
-                    w = w.repeat_interleave(k)
+            vm = self._resolve_valid_mask(x, X, name)
+            w = self.w
+            if w is not None and w.numel() != X.shape[0]:
+                # several rows per token in token-major order (an input [B, S, k, d] whose first two dims are the
+                # call's rows and positions, e.g. hyper-connection streams): every row of token t weighs w_t
+                k = X.shape[0] // max(w.numel(), 1)
+                if x.dim() < 3 or x.shape[0] * x.shape[1] != w.numel() or k * w.numel() != X.shape[0]:
+                    raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {w.numel()} position "
+                                       f"weights (a linear whose input is not rows of tokens)")
+                w = w.repeat_interleave(k)
+            if vm is not None:
+                vm_dev = vm.to(X.device)
+                X = X[vm_dev]
+                if w is not None:
+                    w = w[vm.to(w.device)]
+                if X.shape[0] == 0:
+                    if name not in self.H:
+                        self.H[name] = torch.zeros((x.shape[-1], x.shape[-1]), dtype=torch.float64, device=x.device)
+                        self.n[name] = 0
+                    return
+            if w is not None:
                 X = X.float() * w.to(X.device, torch.float32)[:, None]
             from fitq.convert.syrk import syrk_gram
 
             h = syrk_gram(X)
             if name not in self.H:
-                self.H[name] = torch.zeros_like(h, dtype=torch.float64)
+                acc_dev = (
+                    torch.device("cpu")
+                    if wide_fp64_to_host(h.device, int(h.shape[0]), fp64_matrices=1)
+                    else h.device
+                )
+                self.H[name] = torch.zeros(h.shape, dtype=torch.float64, device=acc_dev)
                 self.n[name] = 0
-            self.H[name].add_(h)
+            if self.H[name].device != h.device:
+                self.H[name].add_(h.to(self.H[name].device))
+            else:
+                self.H[name].add_(h)
+            del h
             self.n[name] += X.shape[0]
 
         return f
@@ -129,7 +170,7 @@ class HessianHooks:
 
         out_H = {}
         for k, v in self.H.items():
-            h64 = v / self.n[k]
+            h64 = v / max(1, self.n[k])
             h32 = h64.float()
             out_H[k] = (h32 if is_gram_psd(h32, 1e-3) else h64).cpu()
         return {"H": out_H, "leader": dict(self.leader), "n": dict(self.n), "n_tok": self.total_tokens()}
@@ -209,6 +250,7 @@ class UpstreamTap:
         self.C: dict[str, torch.Tensor] = {}
         self.N: dict[str, torch.Tensor] = {}
         self.n: dict[str, int] = {}
+        self.valid_mask: torch.Tensor | None = None
 
     @property
     def mode(self) -> str | None:
@@ -216,7 +258,17 @@ class UpstreamTap:
 
     def _hook(self, name):
         def f(mod, inp):
-            X = inp[0].reshape(-1, inp[0].shape[-1])
+            x = inp[0]
+            X = x.reshape(-1, x.shape[-1])
+            if self.valid_mask is not None:
+                vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+                if vm.numel() != X.shape[0]:
+                    k = X.shape[0] // max(vm.numel(), 1)
+                    if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
+                        vm = vm.repeat_interleave(k)
+                    else:
+                        raise RuntimeError(f"UpstreamTap: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+                X = X[vm.to(X.device)]
             if self._state == _TapState.PASS_X:
                 if name in self.X:
                     raise RuntimeError(f"UpstreamTap: {name} ran twice in one call")
@@ -227,16 +279,26 @@ class UpstreamTap:
             if self._state != _TapState.PASS_XT:
                 raise RuntimeError(f"UpstreamTap: {name} ran outside a pass (state={self._state.value!r})")
             X0 = self.X.pop(name)
+            if X.shape[0] == 0:
+                if self._allow_stop and not self.X:
+                    raise _StopForward()
+                return
             E = (X.float() - X0.float()).to(X.dtype)
             Et = E.T.contiguous()
-            c = _mm32(X0.T.contiguous(), Et)
-            nn_ = _mm32(Et, Et)
             if name not in self.C:
-                self.C[name] = torch.zeros_like(c, dtype=torch.float64)
-                self.N[name] = torch.zeros_like(nn_, dtype=torch.float64)
+                width = int(X.shape[1])
+                acc_dev = torch.device("cpu") if wide_fp64_to_host(X.device, width, fp64_matrices=2) else X.device
+                self.C[name] = torch.zeros((width, width), dtype=torch.float64, device=acc_dev)
+                self.N[name] = torch.zeros_like(self.C[name])
                 self.n[name] = 0
-            self.C[name].add_(c)
-            self.N[name].add_(nn_)
+            # Transfer each FP32 product separately so accumulation stays FP64 in call order
+            # without keeping two wide GPU products live simultaneously.
+            c = _mm32(X0.T.contiguous(), Et)
+            self.C[name].add_(c.to(self.C[name].device))
+            del c
+            nn_ = _mm32(Et, Et)
+            self.N[name].add_(nn_.to(self.N[name].device))
+            del nn_, Et, E, X0
             self.n[name] += X.shape[0]
             if self._allow_stop and not self.X:
                 raise _StopForward()
@@ -306,7 +368,7 @@ class UpstreamTap:
         self._state = _TapState.REMOVED
 
     def result(self) -> dict:
-        return {k: {"C": (self.C[k] / self.n[k]).float().cpu(), "N": (self.N[k] / self.n[k]).float().cpu()}
+        return {k: {"C": (self.C[k] / max(1, self.n[k])).float().cpu(), "N": (self.N[k] / max(1, self.n[k])).float().cpu()}
                 for k in self.C}
 
 
@@ -325,6 +387,7 @@ class ExpertRecorder:
     def __init__(self, ex, inputs: bool = True, spill: Path | None = None):
         self.ex, self.calls = ex, ([] if spill is None else SpilledCalls(spill))
         self.w: torch.Tensor | None = None
+        self.valid_mask: torch.Tensor | None = None
         E = ex.gate_up_proj.shape[0]
         self.counts, self.ntok, self.stop_at = torch.zeros(E, dtype=torch.long), 0, None
         self.per_call: list[torch.Tensor] = []
@@ -333,19 +396,36 @@ class ExpertRecorder:
 
         def f(hidden_states, top_k_index, top_k_weights, *args, **kw):
             if self.on and (self.stop_at is None or int(self.counts.min()) < self.stop_at):
-                idx = top_k_index.detach().to(torch.int32).cpu()
-                if not inputs:
-                    call, src = (None, idx, None), (None, top_k_index, None)
-                elif self.w is None:
-                    call = (hidden_states.detach().cpu(), idx, top_k_weights.detach().cpu())
-                    src = (hidden_states, top_k_index, top_k_weights)
-                else:
-                    if self.w.numel() != hidden_states.shape[0]:
+                hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
+                if self.valid_mask is not None:
+                    vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+                    if vm.numel() != hidden_states.shape[0]:
                         raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
-                                           f"{self.w.numel()} position weights")
-                    call = (hidden_states.detach().cpu(), idx, top_k_weights.detach().cpu(),
-                            self.w.detach().to(torch.float32).cpu())
-                    src = (hidden_states, top_k_index, top_k_weights, self.w)
+                                           f"{vm.numel()} valid_mask entries")
+                    vm_dev = vm.to(hidden_states.device)
+                    hs_use = hidden_states[vm_dev]
+                    idx_use = top_k_index[vm_dev]
+                    wt_use = top_k_weights[vm_dev]
+                    if w_use is not None:
+                        if w_use.numel() != hidden_states.shape[0]:
+                            raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
+                                               f"{w_use.numel()} position weights")
+                        w_use = w_use[vm.to(w_use.device)]
+                    if hs_use.shape[0] == 0:
+                        return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
+                idx = idx_use.detach().to(torch.int32).cpu()
+                if not inputs:
+                    call, src = (None, idx, None), (None, idx_use, None)
+                elif w_use is None:
+                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu())
+                    src = (hs_use, idx_use, wt_use)
+                else:
+                    if w_use.numel() != hs_use.shape[0]:
+                        raise RuntimeError(f"ExpertRecorder: {hs_use.shape[0]} expert-input tokens, "
+                                           f"{w_use.numel()} position weights")
+                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu(),
+                            w_use.detach().to(torch.float32).cpu())
+                    src = (hs_use, idx_use, wt_use, w_use)
                 if isinstance(self.calls, SpilledCalls):
                     # a host copy of its own (a card's tensors): the shard is written behind the forward; an element
                     # that IS the caller's tensor (a CPU run) is written at once, before the caller can change it
@@ -356,7 +436,7 @@ class ExpertRecorder:
                 n_e = torch.bincount(idx.reshape(-1).long(), minlength=E)[:E]
                 self.per_call.append(n_e)
                 self.counts += n_e
-                self.ntok += hidden_states.shape[0]
+                self.ntok += hs_use.shape[0]
             return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
 
         self._fwd = fwd
@@ -441,10 +521,12 @@ class SpilledCalls:
         return self._shards
 
     def _write(self, name: str, call: tuple) -> None:
+        from fitq.convert.runtime.atomic import atomic_write_bytes
+
         buf = io.BytesIO()
         torch.save(call, buf)
         data = buf.getbuffer()
-        (self.dir / name).write_bytes(data)
+        atomic_write_bytes(self.dir / name, data)
         alg = _default_shard_digest_algo()
         self._shards.append({"file": name, "bytes": data.nbytes, alg: shard_digest(data, algo=alg),
                              "parts": _parts(call)})
@@ -585,8 +667,8 @@ def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None)
     gate rows first in gate_up_proj)."""
     w = w_gu if w_gu is not None else ex.gate_up_proj[e]
     if w.device != x.device:
-        w = w.to(x.device, non_blocking=True)
-    gu = F.linear(x, w)
+        w = expert_to_device(w, x.device, non_blocking=True)
+    gu = F.linear(x, expert_to_device(w, x.device))
     if hasattr(ex, "_apply_gate"):
         return ex._apply_gate(gu)
     g, u = gu.chunk(2, -1)
@@ -632,7 +714,7 @@ class ExpertTap:
             else:
                 max_stage = max(1, chunk_budget // max(1, single_gu_b))
             if E <= max_stage:
-                self._gu_sub = ex.gate_up_proj[self.ids].to(dev, non_blocking=True)
+                self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)
                 self._gu_chunk = E
             else:
                 self._gu_chunk = max(1, max_stage)
@@ -676,7 +758,19 @@ class ExpertTap:
         return tok_all, w_all, counts, offs
 
     @torch.no_grad()
-    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None):
+    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None):
+        if valid_mask is not None:
+            vm = valid_mask.reshape(-1).to(dtype=torch.bool)
+            if vm.numel() != x.shape[0]:
+                raise RuntimeError(f"ExpertTap: {x.shape[0]} tokens, {vm.numel()} valid_mask entries")
+            vm_dev = vm.to(x.device)
+            x = x[vm_dev]
+            top_k_index = top_k_index[vm_dev]
+            top_k_weights = top_k_weights[vm_dev]
+            if pw is not None:
+                pw = pw[vm.to(pw.device)]
+            if x.shape[0] == 0:
+                return
         if (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("ExpertTap: calls with and without position weights mixed")
         if pw is not None:
@@ -704,7 +798,7 @@ class ExpertTap:
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = self.ex.gate_up_proj[self.ids[j0:j1]].to(self.dev, non_blocking=True)
+            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
             for k, j in enumerate(range(j0, j1)):
                 e = self.ids[j]
                 c = counts[e]
@@ -751,7 +845,7 @@ class ExpertTap:
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = self.ex.gate_up_proj[self.ids[j0:j1]].to(self.dev, non_blocking=True)
+            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
             for k, j in enumerate(range(j0, j1)):
                 e = self.ids[j]
                 c = counts[e]
@@ -776,6 +870,226 @@ class ExpertTap:
         return {"Hall": hall_out, "R": (self.R / N).float(), "Rd": (self.Rd / N).float(),
                 "Ad": (self.Ad / N).float(), "gbar": (self.gsum / N).float(), "n": self.n.cpu(), "ntok": self.N,
                 "experts": self.ids}
+
+    def load_state(self, state: dict, *, hall_state: dict | None = None) -> None:
+        """Restore exact FP64 accumulators saved from earlier passes of a looped layer before feeding new calls."""
+        if self.N != 0 or self.Wsum is not None:
+            raise RuntimeError("ExpertTap.load_state must be called on a fresh tap before feeding calls")
+        if state.get("format") != ETAP_ACCUM_FORMAT:
+            raise ValueError(f"ExpertTap.load_state: unexpected format {state.get('format')!r}")
+        if list(state.get("experts", ())) != self.ids:
+            raise ValueError("ExpertTap.load_state: expert ids mismatch")
+        D, I = int(self.R.shape[-1]), int(self.Rd.shape[-1])
+        if int(state["D"]) != D or int(state["I"]) != I:
+            raise ValueError(f"ExpertTap.load_state: dims ({state['D']}, {state['I']}) != ({D}, {I})")
+        packed = bool(state.get("packed_triu", False))
+        self.R.copy_(unpack_sym_f64(state["R"], D, device=self.dev) if packed else state["R"].to(self.dev, torch.float64))
+        self.Rd.copy_(unpack_sym_f64(state["Rd"], I, device=self.dev) if packed else state["Rd"].to(self.dev, torch.float64))
+        self.Ad.copy_(unpack_sym_f64(state["Ad"], I, device=self.dev) if packed else state["Ad"].to(self.dev, torch.float64))
+        self.gsum.copy_(state["gsum"].to(self.dev, torch.float64))
+        self.n.copy_(state["n"].to(self.dev, torch.long))
+        self.N = int(state["N"])
+        self.Wsum = None if state.get("Wsum") is None else float(state["Wsum"])
+        if self.Hall is not None:
+            hsrc = hall_state if hall_state is not None else state
+            if hsrc.get("Hall") is None:
+                raise ValueError("ExpertTap.load_state: missing Hall accumulator")
+            if int(hsrc["D"]) != D or int(hsrc["N"]) != self.N:
+                raise ValueError("ExpertTap.load_state: Hall dims or token count mismatch")
+            h_packed = bool(hsrc.get("packed_triu", packed))
+            self.Hall.copy_(
+                unpack_sym_f64(hsrc["Hall"], D, device=self.dev) if h_packed else hsrc["Hall"].to(self.dev, torch.float64)
+            )
+
+    def save_state(self, *, packed_triu: bool = True, include_hall: bool = True, meta: dict | None = None) -> dict:
+        """Snapshot exact FP64 accumulators to CPU (upper-triangle packed by default for 2x smaller storage)."""
+        out = {
+            "format": ETAP_ACCUM_FORMAT,
+            "experts": list(self.ids),
+            "D": int(self.R.shape[-1]),
+            "I": int(self.Rd.shape[-1]),
+            "packed_triu": bool(packed_triu),
+            "Hall": (
+                (pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone())
+                if (include_hall and self.Hall is not None)
+                else None
+            ),
+            "R": pack_sym_f64(self.R.cpu()) if packed_triu else self.R.cpu().clone(),
+            "Rd": pack_sym_f64(self.Rd.cpu()) if packed_triu else self.Rd.cpu().clone(),
+            "Ad": pack_sym_f64(self.Ad.cpu()) if packed_triu else self.Ad.cpu().clone(),
+            "gsum": self.gsum.cpu().clone(),
+            "n": self.n.cpu().clone(),
+            "N": int(self.N),
+            "Wsum": self.Wsum,
+        }
+        if meta:
+            out.update(meta)
+        return out
+
+    def save_hall_state(self, *, packed_triu: bool = True, meta: dict | None = None) -> dict:
+        """Snapshot only the layer-shared FP64 ``Hall`` accumulator to CPU."""
+        if self.Hall is None:
+            raise RuntimeError("ExpertTap.save_hall_state: Hall is not tracked on this tap")
+        out = {
+            "format": ETAP_ACCUM_FORMAT,
+            "D": int(self.Hall.shape[-1]),
+            "packed_triu": bool(packed_triu),
+            "Hall": pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone(),
+            "N": int(self.N),
+            "Wsum": self.Wsum,
+        }
+        if meta:
+            out.update(meta)
+        return out
+
+
+ETAP_ACCUM_FORMAT = "fitq-etap-accum/1"
+
+
+def pack_sym_f64(m: torch.Tensor) -> torch.Tensor:
+    """Pack symmetric ``[..., n, n]`` FP64 tensor(s) into upper-triangle ``[..., n*(n+1)//2]`` FP64."""
+    n = int(m.shape[-1])
+    if m.dim() < 2 or int(m.shape[-2]) != n:
+        raise ValueError(f"pack_sym_f64: expected [..., n, n], got {tuple(m.shape)}")
+    r, c = torch.triu_indices(n, n, device=m.device)
+    return m[..., r, c].to(dtype=torch.float64).contiguous()
+
+
+def unpack_sym_f64(triu: torch.Tensor, n: int, device=None) -> torch.Tensor:
+    """Unpack upper-triangle ``[..., n*(n+1)//2]`` FP64 into symmetric ``[..., n, n]`` FP64 on ``device``."""
+    n = int(n)
+    expected = n * (n + 1) // 2
+    if triu.dim() < 1 or int(triu.shape[-1]) != expected:
+        raise ValueError(f"unpack_sym_f64: expected trailing dim {expected} for n={n}, got {tuple(triu.shape)}")
+    dst_dev = torch.device(device) if device is not None else triu.device
+    src = triu.to(device=dst_dev, dtype=torch.float64)
+    out = torch.empty((*src.shape[:-1], n, n), dtype=torch.float64, device=dst_dev)
+    r, c = torch.triu_indices(n, n, device=dst_dev)
+    out[..., r, c] = src
+    out[..., c, r] = src
+    return out
+
+
+def accumulate_loop_etap(
+    ex,
+    rec_calls,
+    etap_dir: Path,
+    tap_plans: list[tuple[int, list[int], list[str]]],
+    *,
+    device,
+    sig: str,
+    prev_apps: list[int],
+    app_idx: int,
+    packed_triu: bool = True,
+) -> int:
+    """Run ``ExpertTap`` online over one looped pass's calls and atomically accumulate FP64 stats per tap chunk.
+
+    Crash-resume idempotent: if ``hall.pt`` or ``t{c0:04d}.pt`` already records ``prev_apps + [app_idx]`` with
+    matching ``sig`` and ``experts``, that chunk is skipped; any other state raises ``RuntimeError``.
+    Returns total bytes stored across ``etap_dir``.
+    """
+    from fitq.convert.runtime.atomic import atomic_torch_save
+    from fitq.convert.runtime.streamio import calls_on
+
+    etap_dir = Path(etap_dir)
+    etap_dir.mkdir(parents=True, exist_ok=True)
+    want_apps = list(prev_apps) + [int(app_idx)]
+    hall_p = etap_dir / "hall.pt"
+    hall_done = False
+    prev_hall = None
+    if hall_p.is_file():
+        h_obj = torch.load(hall_p, weights_only=False)
+        if h_obj.get("format") != ETAP_ACCUM_FORMAT or h_obj.get("sig") != sig:
+            raise RuntimeError(f"{hall_p}: incompatible loop ExpertTap accumulator (sig/format mismatch)")
+        if h_obj.get("apps") == want_apps:
+            hall_done = True
+        elif h_obj.get("apps") == list(prev_apps):
+            prev_hall = h_obj
+        else:
+            raise RuntimeError(f"{hall_p}: expected apps {prev_apps} or {want_apps}, got {h_obj.get('apps')}")
+    elif prev_apps:
+        raise RuntimeError(f"{hall_p}: missing prior loop ExpertTap Hall accumulator for apps {prev_apps}")
+
+    route_cache: dict = {}
+    dummy_hall = torch.empty(0, device=device)
+    for c0, es_tap, _keys in tap_plans:
+        tp = etap_dir / f"t{c0:04d}.pt"
+        prev_chunk = None
+        if tp.is_file():
+            c_obj = torch.load(tp, weights_only=False)
+            if (
+                c_obj.get("format") != ETAP_ACCUM_FORMAT
+                or c_obj.get("sig") != sig
+                or list(c_obj.get("experts", ())) != list(es_tap)
+            ):
+                raise RuntimeError(f"{tp}: incompatible loop ExpertTap chunk (sig/format/experts mismatch)")
+            if c_obj.get("apps") == want_apps:
+                continue
+            if c_obj.get("apps") != list(prev_apps):
+                raise RuntimeError(f"{tp}: expected apps {prev_apps} or {want_apps}, got {c_obj.get('apps')}")
+            prev_chunk = c_obj
+        elif prev_apps:
+            raise RuntimeError(f"{tp}: missing prior loop ExpertTap chunk for apps {prev_apps}")
+
+        need_hall = not hall_done
+        tap = ExpertTap(
+            ex,
+            es_tap,
+            cached_hall=(None if need_hall else dummy_hall),
+            device=device,
+            route_cache=route_cache,
+        )
+        if prev_chunk is not None:
+            tap.load_state(prev_chunk, hall_state=(prev_hall if need_hall else None))
+        for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, device)):
+            tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
+        meta = {"sig": sig, "apps": want_apps}
+        # Save hall.pt before t{c0}.pt so a crash between the two still replays only this chunk without duplicating Hall.
+        if need_hall:
+            atomic_torch_save(tap.save_hall_state(packed_triu=packed_triu, meta=meta), hall_p)
+            hall_done = True
+        atomic_torch_save(tap.save_state(packed_triu=packed_triu, include_hall=False, meta=meta), tp)
+        del tap, prev_chunk
+    route_cache.clear()
+    return sum(p.stat().st_size for p in etap_dir.glob("*.pt"))
+
+
+def load_loop_etap_chunk(
+    etap_dir: Path,
+    c0: int,
+    es_tap: list[int],
+    *,
+    need_hall: bool,
+    sig: str | None = None,
+    expect_apps: list[int] | None = None,
+) -> tuple[dict, dict | None]:
+    """Load and validate one tap chunk's accumulated FP64 state (and optional ``hall.pt``) from ``etap_dir``."""
+    etap_dir = Path(etap_dir)
+    tp = etap_dir / f"t{c0:04d}.pt"
+    if not tp.is_file():
+        raise FileNotFoundError(f"{tp}: missing accumulated loop ExpertTap chunk")
+    chunk_st = torch.load(tp, weights_only=False)
+    if chunk_st.get("format") != ETAP_ACCUM_FORMAT:
+        raise RuntimeError(f"{tp}: unexpected ExpertTap accumulator format {chunk_st.get('format')!r}")
+    if sig is not None and chunk_st.get("sig") != sig:
+        raise RuntimeError(f"{tp}: loop ExpertTap signature mismatch")
+    if expect_apps is not None and chunk_st.get("apps") != list(expect_apps):
+        raise RuntimeError(f"{tp}: loop ExpertTap apps {chunk_st.get('apps')} != expected {list(expect_apps)}")
+    if list(chunk_st.get("experts", ())) != list(es_tap):
+        raise RuntimeError(f"{tp}: loop ExpertTap experts mismatch")
+    hall_st = None
+    if need_hall:
+        hp = etap_dir / "hall.pt"
+        if not hp.is_file():
+            raise FileNotFoundError(f"{hp}: missing accumulated loop ExpertTap Hall")
+        hall_st = torch.load(hp, weights_only=False)
+        if hall_st.get("format") != ETAP_ACCUM_FORMAT:
+            raise RuntimeError(f"{hp}: unexpected ExpertTap Hall format {hall_st.get('format')!r}")
+        if sig is not None and hall_st.get("sig") != sig:
+            raise RuntimeError(f"{hp}: loop ExpertTap Hall signature mismatch")
+        if expect_apps is not None and hall_st.get("apps") != list(expect_apps):
+            raise RuntimeError(f"{hp}: loop ExpertTap Hall apps {hall_st.get('apps')} != expected {list(expect_apps)}")
+    return chunk_st, hall_st
 
 
 def shrink_alpha(n: torch.Tensor, N: int) -> torch.Tensor:

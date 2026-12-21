@@ -3,16 +3,60 @@
 """Pure-math stand-in quantization, floor-cancelling 2-point curve fitting, and regime interpolation for auto_sensitivity."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
 import math
+import mmap
+import os
 from pathlib import Path
-from typing import Any
+import shutil
+from typing import Any, Callable
+import warnings
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
+from fitq.budget.sens_io import (
+    AutoSensitivityError,
+    CLEAN_CACHE_FORMAT,
+    CLEAN_ROUTE_FORMAT,
+    CLEAN_SHARD_FORMAT,
+    SENS_ACTIVE_FRAC_THRESHOLD,
+    SENS_MIN_DOMAIN_SCORED_TOKENS,
+    SENS_RICH_SCORED_TOKENS,
+    SENS_SINGLE_DOC_MAX_ROWS_CAP,
+    _DTYPE_BY_STR,
+    _OverlayHist,
+    _ReadOnlyCleanStore,
+    _TensorSpillStore,
+    _clean_cache_sig,
+    _default_ple_cache_bytes,
+    _default_stream_ram_cap_bytes,
+    _fadvise_dontneed,
+    _is_tmpfs_path as _sens_io_is_tmpfs_path,
+    _read_raw_tensor_slice,
+    _resolve_sens_max_rows,
+    _role_group_of_unit,
+    _row_scored_token_counts,
+    _sens_kl_mask_tiers,
+    _sublayer_of_role,
+    _sublayer_of_uid,
+    _weighted_domain_mean,
+    _write_clean_bin,
+    _write_raw_tensor_bin,
+    accumulate_route_counts,
+    enumerate_layer_stream_items,
+    merge_clean_shards,
+    parse_row_slice,
+    plan_stream_waves,
+    pwrite_raw_tensor_rows,
+    resolve_stream_wave_size,
+)
 
 SHARD_FORMAT = "fitq-sensitivity-shard/2"
+
 ADAPTIVE_ROUTE_MIN_HITS = 10
 ADAPTIVE_ROUTE_TAIL_FRAC = 0.05
 ADAPTIVE_ROUTE_SPEARMAN_TARGET = 0.99
@@ -20,8 +64,7 @@ ADAPTIVE_ROUTE_DEAD_EXPERT_SPEARMAN = 0.995
 ADAPTIVE_ROUTE_DEAD_EXPERT_CONSECUTIVE = 2
 
 
-class AutoSensitivityError(ValueError):
-    """Hard refusal for invalid auto-sensitivity inputs, unmatched units, or non-finite measurements."""
+
 
 TRUNK_PROBE_BITS = 5
 SENSITIVITY_MODES: tuple[str, ...] = ("2pt-fp32", "1pt-legacy")
@@ -88,13 +131,14 @@ def _rotated_standin_2d_multi(
     seed: int = 0,
     *,
     rot_out: bool = True,
+    rot_in_max: int | None = None,
     chunk_rows: int = 8192,
 ) -> list[tuple[torch.Tensor, float, float]]:
     """Fused multi-spec 2D rotated stand-in: runs forward RHT, stats, and norm ONCE across all ``specs``."""
     N, K = int(W2.shape[0]), int(W2.shape[1])
     orig_dtype, dev = W2.dtype, W2.device
     from fitq.format.hadamard import RHT
-    Ui = RHT(K, seed, device=dev) if (K >= 16 and K % 16 == 0) else None
+    Ui = RHT(K, seed, rot_in_max, device=dev) if (K >= 16 and K % 16 == 0) else None
     Uo = RHT(N, seed + 1, 128, device=dev) if (bool(rot_out) and N >= 16 and N % 16 == 0) else None
     b_out = int(Uo.b) if Uo is not None else 1
     step = max(b_out, (int(chunk_rows) // b_out) * b_out) if Uo is not None else max(1, int(chunk_rows))
@@ -108,7 +152,9 @@ def _rotated_standin_2d_multi(
         Wf = W2[r0:r1].float()
         Wr_in = Ui.fwd(Wf) if Ui is not None else Wf
         Uo_c = None if Uo is None else (Uo if (r0 == 0 and r1 == N) else RHT.from_signs(Uo.signs[r0:r1] < 0, b_out, device=dev))
-        Wr = Uo_c.fwd(Wr_in.T).T if Uo_c is not None else Wr_in
+        Wr = Uo_c.fwd(Wr_in.T).T.contiguous() if Uo_c is not None else Wr_in
+        if Uo_c is not None:
+            Wr_in = None
         norm_acc += Wf.pow(2).sum(dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
         row_std = Wr.std(dim=-1, unbiased=False, keepdim=True) if need_std else None
@@ -127,14 +173,52 @@ def _rotated_standin_2d_multi(
 
 
 def _rotated_standin_2d(
-    W2: torch.Tensor, bits: int = TRUNK_PROBE_BITS, seed: int = 0, *, rot_out: bool = True, chunk_rows: int = 8192,
+    W2: torch.Tensor, bits: int = TRUNK_PROBE_BITS, seed: int = 0, *, rot_out: bool = True,
+    rot_in_max: int | None = None, chunk_rows: int = 8192,
     qmax: float | None = None, clip_sigma: float | None = None,
 ) -> tuple[torch.Tensor, float, float]:
     """Rotated-basis uniform stand-in quantization on 2D ``[N, K]`` (supports Gaussian-sigma clipping or amax RTN)."""
     eff_qmax = float(qmax) if qmax is not None else float((1 << (int(bits) - 1)) - 1)
     return _rotated_standin_2d_multi(
-        W2, [(eff_qmax, clip_sigma)], seed=seed, rot_out=rot_out, chunk_rows=chunk_rows,
+        W2, [(eff_qmax, clip_sigma)], seed=seed, rot_out=rot_out, rot_in_max=rot_in_max, chunk_rows=chunk_rows,
     )[0]
+
+
+def _parse_standin_expert_batch_env() -> int | None:
+    """Parse optional ``FITQ_STANDIN_EXPERT_BATCH`` env cap (raises loudly on non-int or ``<= 0``)."""
+    raw = os.environ.get("FITQ_STANDIN_EXPERT_BATCH")
+    if raw is None:
+        return None
+    try:
+        limit = int(raw)
+        if limit < 1:
+            raise ValueError
+    except ValueError:
+        raise ValueError("FITQ_STANDIN_EXPERT_BATCH must be a positive integer") from None
+    return limit
+
+
+def _resolve_standin_expert_batch(N: int, K: int, expert_batch: int, dev: torch.device) -> int:
+    """Resolve effective 3D MoE stand-in batch size: honors ``FITQ_STANDIN_EXPERT_BATCH`` and auto-clamps on tight VRAM (<= 20 GiB free)."""
+    step = max(1, int(expert_batch))
+    env_limit = _parse_standin_expert_batch_env()
+    if env_limit is not None:
+        step = min(step, env_limit)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, total_b = _cap_mem_get_info(dev)
+            cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        except Exception:
+            free_b, total_b, cached_free = 0, 0, 0
+        avail_b = int(free_b) + cached_free
+        if int(total_b) > 0 and avail_b <= (20 << 30):
+            # Transient FP32 RHT scratch is ~8x [N, K] fp32 per expert; keep proportional headroom above it.
+            headroom_b = min(4 << 30, max(1 << 30, int(total_b * 0.15)))
+            usable_b = max(0, avail_b - headroom_b)
+            per_expert_b = max(1, 8 * 4 * int(N) * int(K))
+            auto_step = max(1, usable_b // per_expert_b)
+            step = min(step, auto_step)
+    return step
 
 
 def _rotated_standin_3d_multi(
@@ -143,6 +227,7 @@ def _rotated_standin_3d_multi(
     seed: int = 0,
     *,
     rot_out: bool = True,
+    rot_in_max: int | None = None,
     expert_batch: int = 32,
     compute_dev: torch.device | None = None,
 ) -> list[tuple[torch.Tensor, float, float, list[float]]]:
@@ -150,9 +235,11 @@ def _rotated_standin_3d_multi(
     E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
     orig_dtype, out_dev = W3.dtype, W3.device
     dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else out_dev
+    # Validate env override up front before any allocations so invalid values fail loudly immediately.
+    _parse_standin_expert_batch_env()
     use_rot_in, use_rot_out = (K >= 16 and K % 16 == 0), (bool(rot_out) and N >= 16 and N % 16 == 0)
     from fitq.format.hadamard import hadamard_matrix, pow2_block
-    b_in, b_out = (pow2_block(K) if use_rot_in else 1), (pow2_block(N, 128) if use_rot_out else 1)
+    b_in, b_out = (pow2_block(K, rot_in_max) if use_rot_in else 1), (pow2_block(N, 128) if use_rot_out else 1)
     H_in = hadamard_matrix(b_in, dev, torch.float32) if use_rot_in else None
     H_out = hadamard_matrix(b_out, dev, torch.float32) if use_rot_out else None
     M = len(specs)
@@ -160,12 +247,12 @@ def _rotated_standin_3d_multi(
     if out_dev.type == "cuda":
         need_b = M * int(W3.numel()) * int(W3.element_size())
         try:
-            free_b, total_b = torch.cuda.mem_get_info(out_dev)
+            free_b, total_b = _cap_mem_get_info(out_dev)
             flush_res_b = min(6 << 30, int(total_b * 0.12)) if total_b > 0 else (6 << 30)
             fallback_res_b = min(4 << 30, int(total_b * 0.08)) if total_b > 0 else (4 << 30)
             if free_b < need_b + flush_res_b:
                 torch.cuda.empty_cache()
-                free_b, _ = torch.cuda.mem_get_info(out_dev)
+                free_b, _ = _cap_mem_get_info(out_dev)
             if free_b < need_b + fallback_res_b:
                 out_storage_dev = torch.device("cpu")
         except Exception:
@@ -174,7 +261,7 @@ def _rotated_standin_3d_multi(
     outs = [torch.empty(W3.shape, dtype=orig_dtype, device=out_storage_dev) for _ in range(M)]
     err_mat = torch.empty((M, E), dtype=torch.float64, device=dev)
     norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
-    step = max(1, int(expert_batch))
+    step = _resolve_standin_expert_batch(N, K, expert_batch, dev)
     for e0 in range(0, E, step):
         e1 = min(E, e0 + step)
         Be = e1 - e0
@@ -183,7 +270,9 @@ def _rotated_standin_3d_multi(
         Wr_in = ((Wf * si[:, None, :]).reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) if use_rot_in else Wf
         so = _rht_signs_batched(Be, N, seed + e0 * 31 + 1, 31, dev) if use_rot_out else None
         Wr = (((Wr_in.transpose(-2, -1) * so[:, None, :]).reshape(Be, K, N // b_out, b_out) @ H_out)
-              .reshape(Be, K, N).transpose(-2, -1)) if use_rot_out else Wr_in
+              .reshape(Be, K, N).transpose(-2, -1).contiguous()) if use_rot_out else Wr_in
+        if use_rot_out:
+            Wr_in = None
         norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
         row_std = Wr.std(dim=-1, unbiased=False, keepdim=True) if need_std else None
@@ -213,13 +302,14 @@ def _rotated_standin_3d_multi(
 
 
 def _rotated_standin_3d(
-    W3: torch.Tensor, bits: int = TRUNK_PROBE_BITS, seed: int = 0, *, rot_out: bool = True, expert_batch: int = 32,
+    W3: torch.Tensor, bits: int = TRUNK_PROBE_BITS, seed: int = 0, *, rot_out: bool = True,
+    rot_in_max: int | None = None, expert_batch: int = 32,
     compute_dev: torch.device | None = None, qmax: float | None = None, clip_sigma: float | None = None,
 ) -> tuple[torch.Tensor, float, float, list[float]]:
     """Batched 3D MoE rotated-basis stand-in quantization with single-sync per-expert error reduction."""
     eff_qmax = float(qmax) if qmax is not None else float((1 << (int(bits) - 1)) - 1)
     return _rotated_standin_3d_multi(
-        W3, [(eff_qmax, clip_sigma)], seed=seed, rot_out=rot_out,
+        W3, [(eff_qmax, clip_sigma)], seed=seed, rot_out=rot_out, rot_in_max=rot_in_max,
         expert_batch=expert_batch, compute_dev=compute_dev,
     )[0]
 
@@ -230,6 +320,7 @@ def _rotated_standin_multi_detail(
     seed: int = 0,
     *,
     rot_out: bool = True,
+    rot_in_max: int | None = None,
     chunk_rows: int = 8192,
     expert_batch: int = 32,
     compute_dev: torch.device | None = None,
@@ -239,32 +330,35 @@ def _rotated_standin_multi_detail(
         return [
             (q3, er, nr, pe)
             for q3, er, nr, pe in _rotated_standin_3d_multi(
-                W, specs, seed=seed, rot_out=rot_out, expert_batch=expert_batch, compute_dev=compute_dev,
+                W, specs, seed=seed, rot_out=rot_out, rot_in_max=rot_in_max,
+                expert_batch=expert_batch, compute_dev=compute_dev,
             )
         ]
     if W.ndim == 2:
         return [
             (q2, er, nr, None)
             for q2, er, nr in _rotated_standin_2d_multi(
-                W, specs, seed=seed, rot_out=rot_out, chunk_rows=chunk_rows,
+                W, specs, seed=seed, rot_out=rot_out, rot_in_max=rot_in_max, chunk_rows=chunk_rows,
             )
         ]
     return [(W.clone(), 0.0, 0.0, None) for _ in specs]
 
 
 def _rotated_standin_detail(
-    W: torch.Tensor, bits: int = TRUNK_PROBE_BITS, seed: int = 0, *, rot_out: bool = True, chunk_rows: int = 8192,
+    W: torch.Tensor, bits: int = TRUNK_PROBE_BITS, seed: int = 0, *, rot_out: bool = True,
+    rot_in_max: int | None = None, chunk_rows: int = 8192,
     expert_batch: int = 32, compute_dev: torch.device | None = None,
     qmax: float | None = None, clip_sigma: float | None = None,
 ) -> tuple[torch.Tensor, float, float, list[float] | None]:
     if W.ndim == 3:
         return _rotated_standin_3d(
-            W, bits=bits, seed=seed, rot_out=rot_out, expert_batch=expert_batch,
+            W, bits=bits, seed=seed, rot_out=rot_out, rot_in_max=rot_in_max, expert_batch=expert_batch,
             compute_dev=compute_dev, qmax=qmax, clip_sigma=clip_sigma,
         )
     if W.ndim == 2:
         q2, err_sq, norm_sq = _rotated_standin_2d(
-            W, bits=bits, seed=seed, rot_out=rot_out, chunk_rows=chunk_rows, qmax=qmax, clip_sigma=clip_sigma,
+            W, bits=bits, seed=seed, rot_out=rot_out, rot_in_max=rot_in_max, chunk_rows=chunk_rows,
+            qmax=qmax, clip_sigma=clip_sigma,
         )
         return q2, err_sq, norm_sq, None
     return W.clone(), 0.0, 0.0, None
@@ -303,24 +397,7 @@ def _probe_spec_for_unit(role: str, pt: str, probe_pair: str = DEFAULT_PROBE_PAI
     return name, qmax, clip_sigma
 
 
-def _sublayer_of_role(role: str) -> str:
-    return "mlp" if str(role).lower() in ("experts", "shared", "mlp", "mlp_up", "mlp_down") else "attn"
 
-
-def _sublayer_of_uid(uid: str, role: str | None = None) -> str:
-    if role:
-        return _sublayer_of_role(role)
-    lo = str(uid).lower()
-    return "mlp" if any(tok in lo for tok in (".experts", ".mlp", ".shared", ".gate_proj", ".up_proj", ".down_proj", ".w1", ".w2", ".w3")) else "attn"
-
-
-def _role_group_of_unit(uid: str, role: str | None = None) -> str:
-    """Role-separated 2-point anchor group: ``experts_down`` | ``experts_gate_up`` | ``attn`` | ``mlp``."""
-    r = str(role or "").lower()
-    u_lo = str(uid).lower()
-    if r == "experts" or ".experts." in u_lo:
-        return "experts_down" if u_lo.endswith(".down") else "experts_gate_up"
-    return _sublayer_of_uid(uid, role)
 
 
 def _select_anchor_layers(n_layers: int, loop_passes: dict[int, int] | None = None, regimes: list[str] | None = None) -> set[int]:
@@ -1116,3 +1193,27 @@ def _order_probe_units(
     best_i = max(range(len(units_to_probe)),
                  key=lambda i: sum(int(p.numel()) * int(p.element_size()) for p in matched_by_uid[units_to_probe[i].uid]))
     return [u for i, u in enumerate(units_to_probe) if i != best_i] + [units_to_probe[best_i]], True
+
+
+def _is_tmpfs_path(path: Path | None) -> bool:
+    """Return True if ``path`` resides on a RAM-backed tmpfs/ramfs mount (e.g. ``/dev/shm``)."""
+    return _sens_io_is_tmpfs_path(path)
+
+
+def _shm_dir_bytes(path: Path | None, *, fallback_bytes: int = 0) -> int:
+    """Return RAM bytes held by a tmpfs/``/dev/shm`` clean-cache directory (``0`` on disk)."""
+    if not _is_tmpfs_path(path):
+        return 0
+    assert path is not None
+    total = 0
+    try:
+        if path.is_dir():
+            for child in path.iterdir():
+                if child.is_file():
+                    total += int(child.stat().st_size)
+    except OSError:
+        pass
+    return total if total > 0 else max(0, int(fallback_bytes))
+
+
+

@@ -13,12 +13,15 @@ from __future__ import annotations
 import contextlib
 import copy
 import math
+import os
 import sys
 import threading
+import time
 
 import torch
 
-from fitq.convert.runtime.build import load
+from fitq.convert.enc import metal as _metal
+from fitq.convert.runtime.build import is_hip, load
 from fitq.convert.runtime.compat import max_smem_optin
 
 M32 = 0xFFFFFFFF
@@ -36,10 +39,24 @@ _ENCODE_TLS = threading.local()
 _SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
 
 
+def _use_metal_backend(dev: torch.device | None = None) -> bool:
+    """True when encoding should dispatch to the Apple Silicon Metal backend."""
+    if dev is not None:
+        return dev.type == "mps"
+    return (not torch.cuda.is_available()) and _metal.is_mps_available()
+
+
+def _load_enc(name: str, dev: torch.device | None = None):
+    """Load encoder extension ``name`` for CUDA or Apple Silicon Metal based on tensor/host device."""
+    if _use_metal_backend(dev):
+        return _metal.load_metal(name)
+    return load(name)
+
+
 def clear_workspaces() -> int:
-    """Release persistent per-stream CUDA spill buffers on any already-loaded encoder extensions
-    (``hx_pmfast32``, ``hx_pmsplit``, ``hx_pmsplit_sm12x``, ``hx_pmsplit_q2_fused``, ``hx_syav_fused``).
-    Guarded with ``hasattr``; never builds or imports new extensions."""
+    """Release persistent per-stream CUDA/Metal spill buffers on any already-loaded encoder extensions
+    (``hx_pmfast32``, ``hx_pmsplit``, ``hx_pmsplit_sm12x``, ``hx_pmsplit_q2_fused``, ``hx_syav_fused``,
+    and Metal equivalents). Guarded with ``hasattr``; never builds or imports new extensions."""
     from fitq.convert.runtime import build as _build
 
     cleared = 0
@@ -49,6 +66,7 @@ def clear_workspaces() -> int:
         if hasattr(ext, "clear_workspace") and callable(ext.clear_workspace):
             ext.clear_workspace()
             cleared += 1
+    cleared += _metal.clear_workspaces()
     return cleared
 
 
@@ -78,9 +96,22 @@ class _DeferredStatusCtx:
         self._pending_scale: list[tuple[str | list[tuple[str, int]], torch.Tensor]] = []
         self._pending_amp: list[tuple[str | list[tuple[str, int]], torch.Tensor]] = []
         self._bad_gpu: torch.Tensor | None = None
+        self._acc_gpu: torch.Tensor | None = None
+        self._acc_meta: tuple[str, str] | None = None
         self._nf_pending: list[tuple[torch.Tensor, str, object]] = []
         self._nf_bad_gpu: torch.Tensor | None = None
         self.flushes = 0
+
+    def status_acc_for(self, device: torch.device, name: str, end: str) -> torch.Tensor:
+        """Return a reusable device int32[1] status bitmask accumulator (zero per-step syncs, zero [B] status alloc)."""
+        dev = torch.device(device)
+        if self._acc_gpu is not None and self._acc_gpu.device != dev:
+            self.flush()
+        if self._acc_gpu is None:
+            self._acc_gpu = torch.zeros(1, dtype=torch.int32, device=dev)
+        if self._acc_meta is None:
+            self._acc_meta = (name, end)
+        return self._acc_gpu
 
     def _aux_cap(self) -> int:
         return max(256, self.every * 8)
@@ -140,26 +171,31 @@ class _DeferredStatusCtx:
             self.flush()
 
     def flush(self) -> None:
-        if self._bad_gpu is None and self._nf_bad_gpu is None:
+        if self._bad_gpu is None and self._nf_bad_gpu is None and self._acc_gpu is None:
             self._pending_enc.clear()
             self._pending_scale.clear()
             self._pending_amp.clear()
             self._nf_pending.clear()
+            self._acc_meta = None
             return
         self.flushes += 1
         any_bad = bool(self._bad_gpu) if self._bad_gpu is not None else False
         any_nf = bool(self._nf_bad_gpu) if self._nf_bad_gpu is not None else False
+        acc_bits = int(self._acc_gpu.item()) if self._acc_gpu is not None else 0
         penc = self._pending_enc
         psc = self._pending_scale
         pamp = self._pending_amp
         pnf = self._nf_pending
+        acc_meta = self._acc_meta
         self._pending_enc = []
         self._pending_scale = []
         self._pending_amp = []
         self._nf_pending = []
         self._bad_gpu = None
         self._nf_bad_gpu = None
-        if not any_bad and not any_nf:
+        self._acc_gpu = None
+        self._acc_meta = None
+        if not any_bad and not any_nf and not acc_bits:
             return
         if any_bad:
             for meta, bad in psc:
@@ -213,6 +249,15 @@ class _DeferredStatusCtx:
             for name, end, s1, s2 in penc:
                 _check_status(s1, f"{name} pass 1")
                 _check_status(s2, f"{name} pass 2 ({end})")
+        if acc_bits:
+            name, end = acc_meta or ("pm", "constrained")
+            if acc_bits & 1:
+                raise KernelStatusError(f"{name}: non-finite targets (NaN / inf) in deferred fused batch")
+            if acc_bits & 4:
+                raise KernelStatusError(f"{name}: non-standard fv constants in deferred fused batch")
+            raise KernelStatusError(
+                f"{name} pass 2 ({end}): sequence(s) lost every candidate: NaN / inf targets or an unreachable end constraint"
+            )
 
 
 def current_deferred_status() -> _DeferredStatusCtx | None:
@@ -449,9 +494,25 @@ class PMCode:
         assert X.shape[-1] == self.V
         return torch.cat([X, X.new_full(X.shape[:-1] + (4 - self.V,), self.xpad)], -1).contiguous()
 
-    def fast32_ok(self) -> bool:
-        """pmfast32.cu covers: hash codes whose state product splits into group + symbol shares, and modes 4 / 5;
-        kS >= 8, mode 4 also kS 7"""
+    def fast32_ok(self, device: torch.device | None = None) -> bool:
+        """pmfast32 covers: hash codes whose state product splits into group + symbol shares, and modes 4 / 5;
+        kS >= 8, mode 4 also kS 7 (Metal pmfast32_mps covers mode 5 / L=32 / kS>=8 SyAv codes)."""
+        if _use_metal_backend(device):
+            return (
+                self.mode == 5
+                and self.L == 32
+                and self.kS >= 8
+                and self.esh == 0
+                and self.oadd in (0, self.kS)
+                and self.L - self.kS <= 24
+                and self.L - 2 * self.kS <= 12
+                and float(256 * self.centre).is_integer()
+                and self.fv.numel() >= 6
+                and int(self.fv[2]) == 0
+                and int(self.fv[4]) == 0
+                and (int(self.fv[5]) & 31) == 0
+                and ((int(self.fv[5]) >> 8) & 1) == 1
+            )
         R1 = (1 << self.kS) - 1
         m3 = self.mode in (4, 5)   # value modes that see the whole state (the kernel sets em itself)
         return (self.esh == 0 and ((self.em & R1) == R1 or m3) and self.oadd in (0, self.kS)
@@ -489,13 +550,15 @@ class PMCode:
             and self.kS in (8, 10, 12)
         )
 
-    def fast32_max(self) -> int:
-        """the largest keep pmfast32 runs: 4096 for mode 4 with the L3 table and a compact layout (u16
-        groups, LG <= 16, LB <= 8; or u32 groups and 17-bit u, LG 17, LB <= 10); 2048 for syav_fast-eligible
-        FITQ 1.0 SyAv codes (t2/t2p5/t3, ~78 KiB SMEM at K=2048) on >= 80 KiB opt-in SMEM GPUs (including 99 KiB
-        consumer GPUs sm_86/sm_89/sm_120); else 2048 on >= 115 KiB opt-in SMEM GPUs (sm_80/sm_90) or 1024 on
-        smaller opt-in SMEM GPUs (legacy K=2048 plain layout needs ~104-112 KiB, so K=2048 routes cleanly and
-        bit-identically to pm_viterbi)."""
+    def fast32_max(self, device: torch.device | None = None) -> int:
+        """the largest keep pmfast32 runs: 512 on Apple Silicon Metal (larger keeps route bit-identically to
+        pm_viterbi); 4096 for CUDA mode 4 with the L3 table and a compact layout (u16 groups, LG <= 16, LB <= 8;
+        or u32 groups and 17-bit u, LG 17, LB <= 10); 2048 for syav_fast-eligible FITQ 1.0 SyAv codes (t2/t2p5/t3,
+        ~78 KiB SMEM at K=2048) on >= 80 KiB opt-in SMEM GPUs (including 99 KiB consumer GPUs sm_86/sm_89/sm_120);
+        else 2048 on >= 115 KiB opt-in SMEM GPUs (sm_80/sm_90) or 1024 on smaller opt-in SMEM GPUs (legacy K=2048
+        plain layout needs ~104-112 KiB, so K=2048 routes cleanly and bit-identically to pm_viterbi)."""
+        if _use_metal_backend(device):
+            return 512
         LB = self.LG - self.kS
         cw = (self.LG <= 16 and LB <= 8) or (self.LG == 17 and LB <= 10)
         if self.tab4_ok() and cw:
@@ -511,12 +574,12 @@ class PMCode:
         """Retired pre-1.0 pruned-beam path (unused by FITQ t2..t6)."""
         return False
 
-    def pass_kernel(self, K=None) -> str:
+    def pass_kernel(self, K=None, *, device: torch.device | None = None) -> str:
         """Kernel of a constrained / pass-1 beam pass at keep K."""
         K = K or self.keep
         if self.is_split:
             return "pmsplit_ref" if self.kernel == "generic" else "pmsplit"
-        if self.kernel == "generic" or not (self.fast32_ok() and K <= self.fast32_max()):
+        if self.kernel == "generic" or not (self.fast32_ok(device) and K <= self.fast32_max(device)):
             return "pm_viterbi"
         return "pmfast32"
 
@@ -530,12 +593,32 @@ class PMCode:
         c1 = min(self.kS, LB)
         return min(K << self.kS, 1 << self.LG) >= 1 << (LB + self.kS - c1)
 
-    def widen_kernel(self, K=None) -> str:
+    def close_widen_smem(self, K=None) -> int:
+        """The dynamic shared memory close_widen requests for this shape at keep K (mirrors pm_viterbi.cu's
+        formula exactly; the kernel has no shrink knob)."""
+        K = K or self.keep
+        LB = self.LG - self.kS
+        c1 = min(self.kS, LB)
+        NI = 1 << (LB + self.kS - c1)
+        NSL = min(K, 1 << LB)
+        return (8 * (NI + 1) + 4 * NI + 4 * 3 * K + 4 * (NSL + 1) + 4 * NSL + 4 * (1 << LB)
+                + 4 * (256 + 16) + 4 * 12 + 4 * 256 + 8 * ((1 << LB) + 1) + 4 * 1024)
+
+    def close_card_fits(self, K=None) -> bool:
+        """True when close_widen's shared memory fits the device's opt-in limit. ROCm's 64 KiB LDS is the
+        binding case (some widened shapes need ~65-67 KiB); the torch widened closure computes the same
+        states, so widen_kernel routes those to it on ROCm. CUDA keeps the card closure unconditionally
+        (its opt-in limits are 99-227 KiB and the C++ check stays the hard error there)."""
+        if not is_hip():
+            return True
+        return self.close_widen_smem(K) <= max_smem_optin()
+
+    def widen_kernel(self, K=None, *, device: torch.device | None = None) -> str:
         """Kernels of the widened pass 2: 'auto' = pmfast32 encode_raw + card closure; 'generic' = pm_viterbi + torch."""
         K = K or self.keep
-        if self.kernel == "generic" or not self.close_ok(K):
+        if self.kernel == "generic" or not self.close_ok(K) or not self.close_card_fits(K):
             return "pm_viterbi + torch widened closure"
-        part = "pmfast32 (raw)" if self.fast32_ok() and K <= self.fast32_max() else "pm_viterbi"
+        part = "pmfast32 (raw)" if self.fast32_ok(device) and K <= self.fast32_max(device) else "pm_viterbi"
         return f"{part} + card widened closure"
 
     def kernel_plan(self) -> dict:
@@ -569,18 +652,22 @@ class PMCode:
         n = X.shape[1]
         if not (8 <= n <= 64 and (n & 7) == 0):
             return False
+        if getattr(torch.version, "hip", None):
+            return False
         if torch.cuda.get_device_capability(X.device)[0] < 7:
             return False
         return True
 
-    def _encode_syav_fused(self, X, K, out_dec=None):
+    def _encode_syav_fused(self, X, K, out_dec=None, status_acc=None):
         """Both tail-biting passes asynchronously on syav_fused.cu -> (states, status, status).
         Zero host cudaStreamSynchronize: |x| > 1e15 or rare non-convergent tiles are handled on-stream by
         syav_retry_kern; non-finite targets report status = -999999 for deferred/immediate _check_status."""
         X = self._x4(X)
         st, status = load("hx_syav_fused").encode_tiles(
-            X, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit, out_dec
+            X, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit, out_dec, status_acc
         )
+        if status_acc is not None:
+            return st, None, None
         return st, status, status
 
     def q2_fused_ok(self, X, K=None) -> bool:
@@ -601,18 +688,21 @@ class PMCode:
             and 8 <= n <= 64
             and n % 8 == 0
             and X.is_cuda
+            and not getattr(torch.version, "hip", None)
             and torch.cuda.get_device_capability(X.device)[0] >= 7
         )
 
-    def _encode_q2_fused(self, X, K):
+    def _encode_q2_fused(self, X, K, out_dec=None, status_acc=None):
         """Both tail-biting passes on pmsplit_q2_fused.cu -> (states, status, status).
         Fully asynchronous (zero per-launch CPU-GPU sync): non-finite tiles set status[b] = -999999 in-kernel,
         and any rare retry tiles (|x| > 1e15, non-convergence, non-standard fv) are resolved on-stream by the
         conditional exact retry kernel."""
         X = self._x4(X)
         st, status = load("hx_pmsplit_q2_fused").encode_tiles(
-            X, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit
+            X, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit, out_dec, status_acc
         )
+        if status_acc is not None:
+            return st, None, None
         return st, status, status
 
     def sm12x_ok(self, X, K=None) -> bool:
@@ -625,19 +715,139 @@ class PMCode:
                 and not self.is_q2 and self.L == 32 and self.kS_c == 8 and SM12X_MIN_K <= K <= 2048
                 and 8 <= n <= 64 and n % 8 == 0 and X.is_cuda):
             return False
+        if getattr(torch.version, "hip", None):
+            return False
         cap = tuple(torch.cuda.get_device_capability(X.device))
         return cap in SM12X_ARCHS or cap[0] >= 7
 
-    def _encode_sm12x(self, X, K):
+    def _encode_sm12x(self, X, K, out_dec=None, status_acc=None):
         """Both tail-biting passes on pmsplit_sm12x.cu -> (states, status, status).
         Fully asynchronous (zero per-launch CPU-GPU sync): non-finite tiles set status[b] = -999999 in-kernel,
         and any rare retry tiles (|x| > 1e15, non-convergence, non-standard fv) are resolved on-stream by the
         conditional exact retry kernel."""
         X = self._x4(X)
         st, status = load("hx_pmsplit_sm12x").encode_tiles(
-            X, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit
+            X, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit, out_dec, status_acc
         )
+        if status_acc is not None:
+            return st, None, None
         return st, status, status
+
+    def uses_bounded_bt(self, X, keep=None) -> bool:
+        """True when tail-biting encode(X) executes on a persistent-CTA O(nres) fused kernel
+        (syav_fused / pmsplit_q2_fused / pmsplit_sm12x), whose device backtrack pool is O(sm_count)
+        rather than O(B * n * K)."""
+        if not X.is_cuda:
+            return False
+        if self.syav_fused_ok(X, keep):
+            return True
+        if self.is_split and (self.q2_fused_ok(X, keep) or self.sm12x_ok(X, keep)):
+            return True
+        return False
+
+    def ldlq_fused_ok(self, X_raw, keep=None) -> bool:
+        """True when row-major 16x16 LDLQ fused scale/encode/dequant/diff kernel can run directly on ``X_raw``."""
+        if not (X_raw.is_cuda and X_raw.dtype == torch.float32 and self.V == 4):
+            return False
+        if X_raw.dim() == 2:
+            if X_raw.shape[1] != 16 or X_raw.shape[0] <= 0 or (X_raw.shape[0] % 16) != 0:
+                return False
+            B = X_raw.shape[0] // 16
+        elif X_raw.dim() == 3:
+            if X_raw.shape[0] <= 0 or X_raw.shape[1] != 16 or X_raw.shape[2] != 16:
+                return False
+            B = X_raw.shape[0]
+        else:
+            return False
+        # Reuse existing dispatch guards on a zero-cost shape proxy (n=64)
+        class _ShapeProxy:
+            is_cuda = True
+            is_mps = False
+            shape = (B, 64, 4)
+            device = X_raw.device
+        proxy = _ShapeProxy()
+        if self._remote_eligible(proxy, keep):
+            return False
+        return self.uses_bounded_bt(proxy, keep)
+
+    def encode_ldlq_fused(
+        self,
+        X_raw: torch.Tensor,
+        s_row: torch.Tensor,
+        *,
+        out_dec: torch.Tensor | None = None,
+        diff_out: torch.Tensor | None = None,
+        keep: int | None = None,
+    ) -> torch.Tensor:
+        """Fused row-major 16x16 LDLQ scale (``__fdiv_rn``), 2-pass trellis encode, scaled dequant
+        (``__fmul_rn`` into ``out_dec``), optional fused ``diff_out`` (``__fsub_rn(X_raw, out_dec)``),
+        and 1-sync device ``status_acc`` across all 7 FITQ 1.0 codes. Preserves standing spot-checks."""
+        K = keep or self.keep
+        B = (X_raw.shape[0] // 16) if X_raw.dim() == 2 else X_raw.shape[0]
+        ctx = current_deferred_status()
+        acc = ctx.status_acc_for(X_raw.device, self.name, self.end) if ctx is not None else None
+        if not self.is_split:
+            st, status = load("hx_syav_fused").encode_tiles_ldlq(
+                X_raw, s_row, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit,
+                out_dec, diff_out, acc,
+            )
+        elif self.is_q2:
+            st, status = load("hx_pmsplit_q2_fused").encode_tiles_ldlq(
+                X_raw, s_row, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit,
+                out_dec, diff_out, acc,
+            )
+        else:
+            st, status = load("hx_pmsplit_sm12x").encode_tiles_ldlq(
+                X_raw, s_row, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit,
+                out_dec, diff_out, acc,
+            )
+        if acc is None and bool((status != 0).any()):
+            _check_status(status, f"{self.name} pass 2 ({self.end})")
+
+        with _STATE_LOCK:
+            c = self.stats["calls"]
+        do_spot = self.kernel != "generic" and self.kernel_plan() != self._reference().kernel_plan()
+        i = None
+        X_scaled = None
+        if do_spot:
+            if SPOT_RULE == "seqhash":
+                if SPOT_EVERY:
+                    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, 64, 4)
+                    i = self._spot_check_indices(X_scaled, c)
+            elif SPOT_CALLS and (c + SPOT_SEED) % SPOT_CALLS == 0:
+                gen = torch.Generator().manual_seed(SPOT_SEED + c)
+                i = torch.randperm(B, generator=gen)[:SPOT_SEQS].to(X_raw.device)
+        if i is not None:
+            if X_scaled is None:
+                Xr3 = X_raw.reshape(B, 16, 16)
+                sr3 = s_row.reshape(B, 16, 1)
+                Xi = (Xr3[i] / sr3[i]).reshape(-1, 64, 4)
+            else:
+                Xi = X_scaled[i]
+            ref = self._reference()._encode(Xi, keep, None)
+            with _STATE_LOCK:
+                self.stats["spot_checked"] += int(i.numel())
+                COUNTS["spot_checked"] += int(i.numel())
+            if not torch.equal(ref, st[i]):
+                with _STATE_LOCK:
+                    self.stats["spot_mismatch"] += 1
+                    COUNTS["spot_mismatch"] += 1
+                    call_n = self.stats["calls"]
+                print(f"{self.name}: SPOT-CHECK MISMATCH in call {call_n} ({B} sequences): the whole call "
+                      f"re-encoded on the reference kernels", file=sys.stderr, flush=True)
+                if X_scaled is None:
+                    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, 64, 4)
+                st = self._reference()._encode(X_scaled, keep, None)
+                dec_s = self.decode(st).reshape(B, 16, 16) * s_row.reshape(B, 16, 1)
+                if out_dec is not None:
+                    out_dec.copy_(dec_s.reshape_as(out_dec))
+                if diff_out is not None:
+                    diff_out.copy_((X_raw.reshape(B, 16, 16) - dec_s).reshape_as(diff_out))
+        with _STATE_LOCK:
+            self.stats["calls"] += 1
+            self.stats["seqs"] += B
+            COUNTS["seqs"] += B
+        return st
 
     def forward(self, X, start=None, end=None, par0=0, keep=None):
         """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
@@ -651,16 +861,17 @@ class PMCode:
             # free start = states s = u (top kS bits zero) for every group u, the value of that very state: valid for
             # any value function. free_ok marks the codes that use it by default
             assert par0 % 2 == 0, "free start needs an even first step"
-        kern = self.pass_kernel(K)
+        kern = self.pass_kernel(K, device=X.device)
         if kern in ("pmsplit", "pmsplit_ref"):
-            ext = load("hx_pmsplit")
+            ext = _load_enc("hx_pmsplit", X.device)
             fn = ext.encode_pass_ref if kern == "pmsplit_ref" else ext.encode_pass
             return fn(X, cs, ce, self.L, self.kS_c, self.f_bits, self.is_q2, self.sc, self.delta, K, par0,
                       self.fv, self.centre, self.unit)
         if kern == "pmfast32":
-            st, status = load("hx_pmfast32").encode_pass(X, cs, ce, self.L, self.kS, K, par0, self.C0, self.C1,
-                                                         self.em, self.esh, self.oadd | ((self.oam & M32) << 8),
-                                                         self.XR, self.xre, self.x17, self.centre, self.unit, self.fv)
+            st, status = _load_enc("hx_pmfast32", X.device).encode_pass(
+                X, cs, ce, self.L, self.kS, K, par0, self.C0, self.C1,
+                self.em, self.esh, self.oadd | ((self.oam & M32) << 8),
+                self.XR, self.xre, self.x17, self.centre, self.unit, self.fv)
             return self._trunc_rerun(X, cs, ce, K, par0, st, status)
         return self._forward_generic(X, cs, ce, K, par0)
 
@@ -673,6 +884,13 @@ class PMCode:
         if not (1 <= h < n):
             raise ValueError(f"{self.name}: pass1 overlap requires 1 <= h < n (got h={h}, n={n})")
         K = keep or self.keep
+        if not X.is_cuda:
+            # Metal MPS extensions expose encode_pass / forward (no separate overlap-only entrypoint);
+            # fall back cleanly to standard Pass-1 forward and extract the identical midpoint group.
+            st1, s1 = self.forward(X, start=start, end=None, par0=par0, keep=K)
+            ks_step = self.kS_c if self.is_split else self.kS
+            ov = (((st1[:, h] & M32) >> ks_step) & self.maskG).to(torch.int32).contiguous()
+            return ov, s1
         e = torch.empty(0, dtype=torch.int32, device=X.device)
         cs = e if start is None else (start if (start.dtype == torch.int32 and start.is_contiguous()) else start.to(torch.int32).contiguous())
         if start is None:
@@ -739,8 +957,8 @@ class PMCode:
 
     def _forward_generic(self, X, cs, ce, K, par0):
         """pm_viterbi's pass + backtrack -> (states [B, n] int64, status [B] int32)"""
-        gl, gp, status, _ = load("hx_pmvit").forward(X.float().contiguous(), cs, ce, self.L, self.kS, K, par0,
-                                                     *self._args(), self.centre, self.unit, 4.0)
+        gl, gp, status, _ = _load_enc("hx_pmvit", X.device).forward(X.float().contiguous(), cs, ce, self.L, self.kS, K,
+                                                                    par0, *self._args(), self.centre, self.unit, 4.0)
         return self._backtrack(gl, gp, cs, X.shape[1]), status
 
     def _backtrack(self, gl, gp, cs, n):
@@ -765,7 +983,7 @@ class PMCode:
         the reference) or, where close_ok, the same rule on the GPU (close_widen; bit-identical states).
         Returns (states [B, n] int64, status)."""
         K = keep or self.keep
-        plan = self.widen_kernel(K)
+        plan = self.widen_kernel(K, device=X.device)
         if plan.endswith("torch widened closure"):
             return self._forward_widen_torch(X, g, par0, keep)
         X = self._x4(X)
@@ -777,21 +995,24 @@ class PMCode:
         g32 = g.to(torch.int32).contiguous()
         e0 = torch.empty(0, dtype=torch.int32, device=X.device)
         if plan.startswith("pmfast32"):
-            gl, gp, status, gc = load("hx_pmfast32").encode_raw(Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K,
-                                                                par0, self.C0, self.C1, self.em, self.esh,
-                                                                self.oadd | ((self.oam & M32) << 8), self.XR,
-                                                                self.xre, self.x17, self.centre, self.unit, self.fv)
+            gl, gp, status, gc = _load_enc("hx_pmfast32", X.device).encode_raw(
+                Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K,
+                par0, self.C0, self.C1, self.em, self.esh,
+                self.oadd | ((self.oam & M32) << 8), self.XR,
+                self.xre, self.x17, self.centre, self.unit, self.fv)
             i = self._trunc_rows(status, "widened closure")   # as _trunc_rerun (same raw outputs)
             if i is not None:
-                gl[i], gp[i], status[i], gc[i] = load("hx_pmvit").forward(
+                gl[i], gp[i], status[i], gc[i] = _load_enc("hx_pmvit", X.device).forward(
                     Xf[i, :T].contiguous(), g32[i].contiguous(), e0, self.L, self.kS, K, par0, *self._args(),
                     self.centre, self.unit, 4.0)
         else:
-            gl, gp, status, gc = load("hx_pmvit").forward(Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K, par0,
-                                                          *self._args(), self.centre, self.unit, 4.0)
+            gl, gp, status, gc = _load_enc("hx_pmvit", X.device).forward(
+                Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K, par0,
+                *self._args(), self.centre, self.unit, 4.0)
         _check_status(status, f"{self.name} widened closure, kernel part")
-        st, s2 = load("hx_pmvit").close_widen(Xf, g32, gl, gp, gc, self.L, self.kS, K, par0, *self._args(),
-                                              self.centre, self.unit)
+        st, s2 = _load_enc("hx_pmvit", X.device).close_widen(
+            Xf, g32, gl, gp, gc, self.L, self.kS, K, par0, *self._args(),
+            self.centre, self.unit)
         if bool((s2 != 0).any()):
             raise KernelStatusError(f"{self.name} widened closure: no finite path ends in the start group")
         return st, s2
@@ -808,7 +1029,7 @@ class PMCode:
         assert T >= 1, "sequence too short for the closure"
         Xf = X.float().contiguous()
         e0 = torch.empty(0, dtype=torch.int32, device=dev)
-        ext = load("hx_pmvit")
+        ext = _load_enc("hx_pmvit", dev)
         gl, gp, status, gc = ext.forward(Xf[:, :T].contiguous(), g.to(torch.int32).contiguous(), e0, self.L, kS, K,
                                          par0, *self._args(), self.centre, self.unit, 4.0)
         _check_status(status, f"{self.name} widened closure, kernel part")
@@ -871,35 +1092,31 @@ class PMCode:
         st = torch.cat([((prev << kS) | (us & (R - 1))) & self.maskL, tail], 1)
         return st, status
 
-    def encode(self, X, tailbite=True, keep=None, info=None):
-        """tail-biting encode: pass 1 on the sequence rolled by n/2 (free start when the first (even) value depends
-        on the group only, else from group 0), overlap = the group at the rolled position n/2; pass 2 with start =
-        end = overlap under self.end ('constrained' beam end or 'widened' closure).
+    def _spot_check_indices(self, X, call_n: int):
+        if self.kernel == "generic" or self.kernel_plan() == self._reference().kernel_plan():
+            return None
+        if SPOT_RULE == "seqhash":
+            if SPOT_EVERY:
+                h = seq_hash(X)
+                i = (h % SPOT_EVERY == 0).nonzero().flatten()
+                if SPOT_LOG and i.numel():
+                    with _STATE_LOCK:
+                        with open(SPOT_LOG, "a") as f:
+                            f.write("".join(f"{v}\n" for v in h[i].tolist()))
+                if i.numel():
+                    return i
+            return None
+        if SPOT_CALLS and (call_n + SPOT_SEED) % SPOT_CALLS == 0:
+            gen = torch.Generator().manual_seed(SPOT_SEED + call_n)
+            return torch.randperm(X.shape[0], generator=gen)[:SPOT_SEQS].to(X.device)
+        return None
 
-        Standing spot-check of the fast kernels: every SPOT_CALLS-th call, a seeded sample
-        of up to SPOT_SEQS sequences is re-encoded on the reference kernels (kernel 'generic': pm_viterbi + the torch
-        widened closure) and compared state for state; a mismatch re-encodes the whole call on the reference, is
-        logged on stderr and counted (stats / COUNTS spot_checked, spot_mismatch: per layer in the file meta)."""
-        if not tailbite:
-            raise ValueError("the file format stores tail-biting streams only")
-        st = self._encode(X, keep, info)
+    def _finish_encode_spot_check(self, X, st, keep, info):
+        """Run standing spot-check on a completed encode; returns (states, reencoded_on_ref)."""
         with _STATE_LOCK:
             c = self.stats["calls"]
-        i = None
-        if self.kernel != "generic" and self.kernel_plan() != self._reference().kernel_plan():
-            if SPOT_RULE == "seqhash":
-                if SPOT_EVERY:
-                    h = seq_hash(X)
-                    i = (h % SPOT_EVERY == 0).nonzero().flatten()
-                    if SPOT_LOG and i.numel():
-                        with _STATE_LOCK:
-                            with open(SPOT_LOG, "a") as f:
-                                f.write("".join(f"{v}\n" for v in h[i].tolist()))
-                    if not i.numel():
-                        i = None
-            elif SPOT_CALLS and (c + SPOT_SEED) % SPOT_CALLS == 0:
-                gen = torch.Generator().manual_seed(SPOT_SEED + c)
-                i = torch.randperm(X.shape[0], generator=gen)[:SPOT_SEQS].to(X.device)
+        i = self._spot_check_indices(X, c)
+        reencoded = False
         if i is not None:
             B = X.shape[0]
             ref = self._reference()._encode(X[i], keep, None)
@@ -914,11 +1131,77 @@ class PMCode:
                 print(f"{self.name}: SPOT-CHECK MISMATCH in call {call_n} ({B} sequences): the whole call "
                       f"re-encoded on the reference kernels", file=sys.stderr, flush=True)
                 st = self._reference()._encode(X, keep, info)
+                reencoded = True
         with _STATE_LOCK:
             self.stats["calls"] += 1
             self.stats["seqs"] += X.shape[0]
             COUNTS["seqs"] += X.shape[0]
+        return st, reencoded
+
+    def encode(self, X, tailbite=True, keep=None, info=None):
+        """tail-biting encode: pass 1 on the sequence rolled by n/2 (free start when the first (even) value depends
+        on the group only, else from group 0), overlap = the group at the rolled position n/2; pass 2 with start =
+        end = overlap under self.end ('constrained' beam end or 'widened' closure).
+
+        Standing spot-check of the fast kernels: every SPOT_CALLS-th call, a seeded sample
+        of up to SPOT_SEQS sequences is re-encoded on the reference kernels (kernel 'generic': pm_viterbi + the torch
+        widened closure) and compared state for state; a mismatch re-encodes the whole call on the reference, is
+        logged on stderr and counted (stats / COUNTS spot_checked, spot_mismatch: per layer in the file meta)."""
+        if not tailbite:
+            raise ValueError("the file format stores tail-biting streams only")
+        st = self._encode(X, keep, info)
+        st, _ = self._finish_encode_spot_check(X, st, keep, info)
         return st
+
+    def _remote_eligible(self, X, keep=None) -> bool:
+        """True when opt-in remote worker offload is configured and eligible for this call."""
+        if (
+            X.shape[0] < 32
+            or not (X.is_mps or X.is_cuda)
+            or not (os.environ.get("FITQ_REMOTE_CONF", "").strip() or os.environ.get("FITQ_REMOTE_PMSPLIT", "").strip())
+        ):
+            return False
+        K_eff = keep or self.keep
+        if not (
+            (self.is_split and self.end == "constrained" and self.kernel != "generic")
+            or (
+                (not self.is_split)
+                and self.syav_fast_ok()
+                and self.pass_kernel(K_eff, device=X.device) == "pmfast32"
+                and K_eff <= 2048
+                and X.shape[1] <= 2048
+            )
+        ):
+            return False
+        from fitq.convert.enc.remote_pmsplit import get_eligible_specs
+
+        return bool(get_eligible_specs(self, K_eff))
+
+    def encode_and_decode(self, X, tailbite=True, keep=None, info=None):
+        """Tail-biting encode returning ``(states, decoded)`` in one fused kernel pass across all 7 FITQ 1.0
+        codes (``syav_fused``, ``pmsplit_q2_fused``, ``pmsplit_sm12x``) without launching a separate
+        ``decode(states)`` kernel. Preserves standing spot-check fallback and falls back cleanly to
+        ``self.decode(states)`` on non-fused paths."""
+        if not tailbite:
+            raise ValueError("the file format stores tail-biting streams only")
+        out_dec = None
+        if info is None and self.uses_bounded_bt(X, keep) and not self._remote_eligible(X, keep):
+            Xf = self._x4(X)
+            out_dec = torch.empty_like(Xf)
+            st = self._encode(Xf, keep, None, out_dec=out_dec)
+            st, reencoded = self._finish_encode_spot_check(X, st, keep, None)
+            if reencoded:
+                out_dec = self.decode(st)
+            elif self.V < 4:
+                out_dec = out_dec[..., :self.V]
+            if out_dec.dtype != X.dtype:
+                out_dec = out_dec.to(X.dtype)
+            return st, out_dec
+        st = self.encode(X, tailbite=True, keep=keep, info=info)
+        out = self.decode(st)
+        if out.dtype != X.dtype:
+            out = out.to(X.dtype)
+        return st, out
 
     def _reference(self):
         """this code on the reference kernels (kernel 'generic'), made once (thread-safe)"""
@@ -934,14 +1217,59 @@ class PMCode:
                     self._ref = ref
         return ref
 
-    def _encode(self, X, keep, info):
+    def _encode(self, X, keep, info, out_dec=None, _allow_remote=True):
         ctx = current_deferred_status()
         n = X.shape[1]
         h = n // 2
         if h % self.phases:
             raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
+        K_eff = keep or self.keep
+        if _allow_remote and info is None and out_dec is None and self._remote_eligible(X, K_eff):
+            from fitq.convert.enc.remote_pmsplit import (
+                RPC_TIMEOUT_S,
+                submit_remote_multi,
+                update_adaptive_frac_multi,
+            )
+
+            X4 = self._x4(X).contiguous()
+            if not bool(torch.isfinite(X4).all()):
+                return self._encode(X4, keep, None, out_dec=None, _allow_remote=False)
+            mid0, rem_tasks = submit_remote_multi(X4, self, K_eff)
+            if rem_tasks:
+                t_loc0 = time.perf_counter()
+                st_l = self._encode(X4[:mid0].contiguous(), keep, None, out_dec=None, _allow_remote=False)
+                if X.is_mps:
+                    torch.mps.synchronize()
+                elif X.is_cuda:
+                    torch.cuda.synchronize(X.device)
+                t_loc = time.perf_counter() - t_loc0
+                st_parts = [st_l]
+                rem_stats = []
+                all_ok = True
+                wait_timeout = RPC_TIMEOUT_S + 30.0
+                for s_lo, s_hi, fut in rem_tasks:
+                    try:
+                        res = fut.result(timeout=wait_timeout) if fut is not None else None
+                    except Exception:
+                        res = None
+                    if res is not None:
+                        st_r, s1_r, s2_r, rpc_dt = res
+                        if bool(((s1_r != 0) | (s2_r != 0)).any()):
+                            all_ok = False
+                            st_r = self._encode(X4[s_lo:s_hi].contiguous(), keep, None, out_dec=None, _allow_remote=False)
+                        else:
+                            st_r = st_r.to(X.device)
+                            rem_stats.append((getattr(fut, "_rem_addr", "?"), s_hi - s_lo, rpc_dt))
+                    else:
+                        all_ok = False
+                        st_r = self._encode(X4[s_lo:s_hi].contiguous(), keep, None, out_dec=None, _allow_remote=False)
+                    st_parts.append(st_r)
+                if all_ok and rem_stats and mid0 > 0:
+                    update_adaptive_frac_multi(self.name, K_eff, mid0, t_loc, rem_stats)
+                return torch.cat(st_parts, dim=0)
         if info is None and self.syav_fused_ok(X, keep):
-            st, s1, s2 = self._encode_syav_fused(X, keep or self.keep)
+            acc = ctx.status_acc_for(X.device, self.name, self.end) if ctx is not None else None
+            st, s1, s2 = self._encode_syav_fused(X, K_eff, out_dec=out_dec, status_acc=acc)
             if s1 is not None:
                 if ctx is not None:
                     ctx.record_enc(self.name, self.end, s1, s2)
@@ -949,15 +1277,16 @@ class PMCode:
                     _check_status(s1, f"{self.name} pass 1")
                     _check_status(s2, f"{self.name} pass 2 ({self.end})")
             return st
-        K_eff = keep or self.keep
         in_kernel_fin = (
-            self.is_split
-            or (
-                X.is_cuda
-                and self.syav_fast_ok()
-                and self.pass_kernel(K_eff) == "pmfast32"
-                and K_eff <= 2048
-                and X.shape[1] <= 2048
+            X.is_cuda
+            and (
+                self.is_split
+                or (
+                    self.syav_fast_ok()
+                    and self.pass_kernel(K_eff, device=X.device) == "pmfast32"
+                    and K_eff <= 2048
+                    and X.shape[1] <= 2048
+                )
             )
         )
         if not in_kernel_fin:
@@ -972,9 +1301,11 @@ class PMCode:
                 raise KernelStatusError(f"{self.name}: non-finite targets (NaN / inf) in this call")
         ks_step = self.kS_c if self.is_split else self.kS
         if info is None and self.is_split and self.q2_fused_ok(X, keep):
-            st, s1, s2 = self._encode_q2_fused(X, keep or self.keep)
+            acc = ctx.status_acc_for(X.device, self.name, self.end) if ctx is not None else None
+            st, s1, s2 = self._encode_q2_fused(X, keep or self.keep, out_dec=out_dec, status_acc=acc)
         elif info is None and self.is_split and self.sm12x_ok(X, keep):
-            st, s1, s2 = self._encode_sm12x(X, keep or self.keep)
+            acc = ctx.status_acc_for(X.device, self.name, self.end) if ctx is not None else None
+            st, s1, s2 = self._encode_sm12x(X, keep or self.keep, out_dec=out_dec, status_acc=acc)
         # Win #2: 2-stream micro-batch Pass-1/Pass-2 pipelining (B/2 + B/2) on solo CUDA split calls (B >= 256)
         # hides Wave-4 tail bubbles while keeping 100% bit-exact independent sequence outputs!
         elif (
@@ -1021,7 +1352,7 @@ class PMCode:
             s1 = torch.cat((err1_0, err1_1), dim=0)
             s2 = torch.cat((err2_0, err2_1), dim=0)
         else:
-            if info is None and h >= 1:
+            if info is None and h >= 1 and X.is_cuda:
                 z = None if self.free_ok else torch.zeros(X.shape[0], dtype=torch.int32, device=X.device)
                 o, s1 = self.forward_pass1_overlap(torch.roll(X, h, dims=1), z, h, keep=keep)
                 if not self.is_split and ctx is None:
@@ -1051,15 +1382,16 @@ class PMCode:
 
     def qbytes(self, st, par0=0):
         if self.is_split:
-            if st.is_cuda:
-                return load("hx_pmsplit").decode(st.contiguous(), par0, self.is_q2, self.sc, self.delta, self.fv).long()
+            if st.is_cuda or st.is_mps:
+                return _load_enc("hx_pmsplit", st.device).decode(
+                    st.contiguous(), par0, self.is_q2, self.sc, self.delta, self.fv).long()
             n = st.shape[-1]
             out = torch.empty(*st.shape, 4, dtype=torch.long, device=st.device)
             for ph in range(4):
                 idx = torch.arange(ph, n, 4, device=st.device)
                 out[..., idx, :] = qbytes_ref(st[..., idx], (ph + par0) & 3, self)
             return out
-        return load("hx_pmvit").decode(st.contiguous(), par0, *self._args()).long()[..., :self.V]
+        return _load_enc("hx_pmvit", st.device).decode(st.contiguous(), par0, *self._args()).long()[..., :self.V]
 
     def decode(self, st, par0=0):
         return (self.qbytes(st, par0).float() - self.centre) * self.unit
@@ -1170,6 +1502,13 @@ def beam_ref(code, X, K, start=None, end=None, par0=0):
     """float64 dense-group reference of the kernel's rule (top-K successor groups by (cost, u), end forced reachable
     at n - 2); returns (states, cost). Memory 2^LG per sequence per step: fine for LG <= 20 and a few sequences."""
     B, n, _ = X.shape
+    orig_dev = X.device
+    if orig_dev.type == "mps":
+        X = X.cpu()
+        if start is not None:
+            start = start.cpu()
+        if end is not None:
+            end = end.cpu()
     dev = X.device
     kS, LG = code.kS, code.LG
     NG, R = 1 << LG, 1 << kS
@@ -1225,11 +1564,13 @@ def beam_ref(code, X, K, start=None, end=None, par0=0):
             states[b, t] = ((g << kS) | (us[t] & (R - 1))) & code.maskL
             g = us[t]
         costs[b] = float(Mk[0])
-    return states, costs
+    return states.to(orig_dev), costs.to(orig_dev if orig_dev.type != "mps" else "cpu")
 
 
 def path_cost(code, X, st, par0=0):
     n = X.shape[1]
     pm = code.phases - 1   # mode 5: the step phase t mod 4 (kernel-review 13-11, b2396c0)
-    v = torch.stack([values_ref(st[:, t], (t + par0) & pm, code) for t in range(n)], 1)
-    return ((X.double() - v[..., :X.shape[-1]]) ** 2).sum((1, 2))
+    x_ref = X.cpu() if X.is_mps else X
+    st_ref = st.cpu() if st.is_mps else st
+    v = torch.stack([values_ref(st_ref[:, t], (t + par0) & pm, code) for t in range(n)], 1)
+    return ((x_ref.double() - v[..., :x_ref.shape[-1]]) ** 2).sum((1, 2))

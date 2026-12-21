@@ -40,6 +40,7 @@ from fitq.budget.rules import (
 )
 from fitq.budget.solver import (
     _TO_SOLVE_W,
+    build_pp_serving_vram,
     enforce_prefer_speed_moe,
     from_solve_w as _from_solve_w,
     polish_assignment as _polish_assignment,
@@ -50,709 +51,51 @@ from fitq.budget.solver import (
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.format.codes import LOWBIT_GATE_WEIGHTS, VALID_BITS, parse_bits
 from fitq.format.hadamard import (
+    DEFAULT_SHARDED_ROT_IN_MAX,
     TP_COL_SHARDED_SUFFIXES,
     TP_ROW_SHARDED_SUFFIXES,
     is_tp_col_sharded,
     is_tp_row_sharded,
     native_tp_compatibility,
+    sharded_rot_in_cap,
     tp_safe_block,
+    validate_rot_in_sharded_max,
     validate_tp_safe,
 )
 
-WIDTHMAP_FORMAT = "qf-widthmap/1"
-ALLOCATION_SOURCE_FAST = "heuristic_no_sensitivity"
-ALLOCATION_SOURCE_SENS = "sensitivity_measured"
-ALLOCATION_SOURCE = ALLOCATION_SOURCE_FAST
-VALID_VISION = ("omit", "int8", "exact")
-VALID_MTP = ("keep", "omit")
-VALID_EMBEDDING = ("int8row", "exact")
-VALID_ALLOC = ("fast", "sensitivity")
 
-# Intermediate fractional per-expert mean widths offered inside DP for skewed MoE units (exact half-bit sums)
-_PE_FRAC_MEAN_WIDTHS: tuple[str, ...] = ("2.25", "2.75", "3.125", "3.25", "3.375", "3.75", "4.5")
-
-
-def _width_bits(width: str) -> float:
-    """Bit width of a canonical FITQ width string or fractional per-expert mean width string."""
-    b = WIDTH_BITS.get(width)
-    return float(b) if b is not None else float(width)
-
-# Hardware-neutral role sensitivity weights:
-#   - On MoE: always-read dense layers get high priority (amplified by (E / topk)^0.85).
-#   - On dense (A1 fix): attention has mild priority over MLP (2.0 vs 1.0) with NO forced t6 floor,
-#     allowing dense attention smoothly down to 3.5/4-bit so MLPs are never starved.
-ROLE_IMPORTANCE_MOE: dict[str, float] = {
-    "mixer": 8.0,
-    "ple_proj": 8.0,
-    "lm_head": 6.0,
-    "attn": 5.2,
-    "indexer": 5.0,
-    "shared": 4.8,
-    "linear_attn": 4.4,
-    "mlp": 1.4,
-    "experts": 1.0,
-}
-ROLE_IMPORTANCE_DENSE: dict[str, float] = {
-    "mixer": 6.0,
-    "ple_proj": 6.0,
-    "lm_head": 4.0,
-    "shared": 2.5,
-    "attn": 2.0,
-    "indexer": 1.9,
-    "linear_attn": 1.8,
-    "mlp": 1.0,
-    "experts": 1.0,
-}
-
-_LAYER_RX = re.compile(r"^(.*layers\.(\d+)\.)(.+)$")
-_PER_EXPERT_RX = re.compile(r"^(.*experts)\.(\d+)\.(gate|up|down|w1|w2|w3)(?:_proj)?\.weight$")
-
-
-class AutoMapError(ValueError):
-    """Hard refusal when auto width-map generation cannot satisfy the requested target."""
-
-
-@dataclasses.dataclass(frozen=True)
-class AllocUnit:
-    uid: str
-    layer: int
-    role: str
-    keys: tuple[str, ...]
-    numel: int
-    out_rows: int
-    importance: float
-    is_expert: bool = False
-    passes: int = 1
-    in_dim: int = 0
-    is_col_sharded: bool = False
-
-    @property
-    def id(self) -> str:
-        """Alias for ``fitq.budget.solve.dp`` compatibility."""
-        return self.uid
-
-    @property
-    def scale_bytes(self) -> int:
-        return self.out_rows * 2  # fp16 per-row scale
-
-    def payload_bytes(self, width: str) -> float:
-        return self.numel * (_width_bits(width) / 8.0)
-
-    def storage_bytes(self, width: str) -> float:
-        return self.payload_bytes(width) + self.scale_bytes
-
-
-def nearest_valid_bits(bpw: float) -> int | float:
-    """Return the nearest FITQ 1.0 trellis width in VALID_BITS to ``bpw``."""
-    best = min(VALID_BITS, key=lambda b: (abs(float(b) - float(bpw)), float(b)))
-    return int(best) if float(best).is_integer() else float(best)
-
-
-def read_safetensors_headers(model_dir: Path) -> dict[str, dict]:
-    """Read ONLY safetensors JSON headers from ``model_dir`` (zero weight bytes loaded)."""
-    idx_path = model_dir / "model.safetensors.index.json"
-    files: list[Path] = []
-    if idx_path.is_file():
-        idx = json.loads(idx_path.read_text(encoding="utf-8"))
-        wmap = idx.get("weight_map")
-        if isinstance(wmap, dict) and wmap:
-            seen: set[str] = set()
-            for fname in wmap.values():
-                if fname not in seen:
-                    seen.add(fname)
-                    fp = model_dir / fname
-                    if not fp.is_file():
-                        raise AutoMapError(f"safetensors shard listed in index not found: {fp}")
-                    files.append(fp)
-    if not files:
-        files = sorted(model_dir.glob("*.safetensors"))
-    if not files:
-        hdr_cache = model_dir / ".fitq_safetensors_headers.json"
-        if hdr_cache.is_file():
-            cached = json.loads(hdr_cache.read_text(encoding="utf-8"))
-            tensors = cached.get("tensors") if isinstance(cached, dict) else None
-            if isinstance(tensors, dict) and tensors:
-                return tensors
-        raise AutoMapError(f"no *.safetensors files found in {model_dir}")
-
-    tensors: dict[str, dict] = {}
-    for fp in files:
-        with open(fp, "rb") as f:
-            raw_len = f.read(8)
-            if len(raw_len) < 8:
-                raise AutoMapError(f"{fp}: truncated safetensors header")
-            hdr_len = struct.unpack("<Q", raw_len)[0]
-            hdr = json.loads(f.read(hdr_len).decode("utf-8"))
-        for k, meta in hdr.items():
-            if k == "__metadata__":
-                continue
-            shape = [int(d) for d in (meta.get("shape") or [])]
-            dtype = str(meta.get("dtype") or "BF16")
-            tensors[k] = {"shape": shape, "dtype": dtype}
-    if not tensors:
-        raise AutoMapError(f"no weight tensors found in safetensors headers of {model_dir}")
-    return tensors
-
-
-def _fallback_classify(name: str) -> tuple[str, str]:
-    """Fallback role classifier when no ModelSettings file matches."""
-    lo = name.lower()
-    if mem.is_vision_name(name):
-        return "vision", "exact"
-    if lo.startswith(("mtp.", "language_model.mtp.")):
-        return "mtp", "packed" if name.endswith(".weight") else "exact"
-    if ".ple_embedding.ngram_embedding." in lo:
-        return "table", rules.TABLE_DEFAULT
-    if "embed_tokens" in lo or "wte" in lo or "word_embeddings" in lo or lo.endswith(".embed.weight"):
-        return "embed", rules.EMBEDDING_DEFAULT
-    if "lm_head" in lo or lo == "output.weight" or lo.endswith(".unembed.weight"):
-        return "lm_head", rules.HEAD_FAST_DEFAULT
-    if not name.endswith(".weight") and "experts" not in lo:
-        return "other", "exact"
-    if any(k in lo for k in (
-        "layernorm", "rmsnorm", ".norm.", "q_norm", "k_norm",
-        "kv_a_layernorm", "q_a_layernorm", "conv1d", "a_log", "dt_bias",
-        "e_score_correction_bias", "dt_proj", "x_proj",
-        "block_inject_weight", "hyper_connection_mixer",
-    )):
-        return "other", "exact"
-    if re.search(r"(?:mlp|block_sparse_moe|feed_forward)\.(?:gate|router)\.weight$", lo):
-        return "other", "exact"
-    if "shared_expert_gate" in lo:
-        return "other", "exact"
-    if "experts" in lo:
-        # Ignore quantization side-scale tensors in NVFP4/MXFP8/FP8 checkpoints
-        if any(s in lo for s in ("_scale", ".scales", "scale_inv", "_amax")):
-            return "quant_meta", "exact"
-        return "experts", "packed"
-    if any(s in lo for s in ("_scale", ".scales", "scale_inv", "_amax")):
-        return "quant_meta", "exact"
-    if "shared_expert" in lo:
-        return "shared", "packed"
-    if "hyper_connection" in lo and "input_mix" in lo:
-        return "mixer", "packed"
-    if ".ple." in lo and ("key_proj" in lo or "value_proj" in lo):
-        return "ple_proj", "packed"
-    if "linear_attn" in lo or "deltanet" in lo:
-        if "in_proj_a" in lo or "in_proj_b" in lo:
-            return "other", "exact"
-        return "linear_attn", "packed"
-    if "indexer" in lo:
-        return "indexer", "packed"
-    if any(k in lo for k in ("self_attn", "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj")):
-        return "attn", "packed"
-    if any(k in lo for k in (".mlp.", "gate_proj", "up_proj", "down_proj", "gate_up_proj", "fc1", "fc2")):
-        return "mlp", "packed"
-    return "other", "exact"
-
-
-def _map_settings_role(st_role: str) -> str:
-    if st_role == "embedding":
-        return "embed"
-    if st_role == "head":
-        return "lm_head"
-    if st_role == "vision":
-        return "vision"
-    if st_role in ("mtp", "mtp_experts", "mtp_fc"):
-        return "mtp"
-    if st_role == "table":
-        return "table"
-    if st_role == "attn":
-        return "attn"
-    if st_role == "indexer":
-        return "indexer"
-    if st_role == "linear_attn":
-        return "linear_attn"
-    if st_role == "shared":
-        return "shared"
-    if st_role == "mixer":
-        return "mixer"
-    if st_role == "ple_proj":
-        return "ple_proj"
-    if st_role == "mlp":
-        return "mlp"
-    if st_role == "experts":
-        return "experts"
-    return "other"
-
-
-def _is_non16_or_tiny_2d(shape: list[int]) -> bool:
-    """True when a 2D (or 3D expert) weight is too small (<16) or not 16-aligned for FITQ packed blocks."""
-    if len(shape) == 2:
-        return min(shape[0], shape[1]) < 16 or (shape[0] % 16 != 0) or (shape[1] % 16 != 0)
-    if len(shape) == 3:
-        return min(shape[1], shape[2]) < 16 or (shape[1] % 16 != 0) or (shape[2] % 16 != 0)
-    return False
-
-
-def _depth_multiplier(layer: int, n_layers: int) -> float:
-    """Smooth U-shaped architectural sensitivity multiplier: protects first and last layers most."""
-    if n_layers <= 1:
-        return 1.0
-    if layer == 0:
-        return 2.6
-    if layer == n_layers - 1:
-        return 2.2
-    if n_layers >= 4 and layer == 1:
-        return 1.65
-    if n_layers >= 6 and layer == n_layers - 2:
-        return 1.45
-    frac = layer / float(n_layers - 1)
-    u_curve = 1.0 + 0.16 * ((2.0 * frac - 1.0) ** 2)
-    early_boost = 0.25 * max(0.0, 1.0 - frac / 0.25)
-    return u_curve + early_boost
-
-
-def _extract_loop_passes(cfg: dict, st, n_layers: int) -> dict[int, int]:
-    """Return {layer: pass_multiplicity} for looped architectures via ``settings.compute_carry_spec``."""
-    from fitq.convert.settings import compute_carry_spec
-
-    return dict(compute_carry_spec(cfg, st, n_layers).loop_passes)
-
-
-def _extract_has_history(cfg: dict, st, loop_passes: dict[int, int]) -> bool:
-    """True when the architecture carries block-history states (looped or unlooped AttnRes)."""
-    if loop_passes:
-        return True
-    from fitq.convert.settings import compute_carry_spec
-
-    return compute_carry_spec(cfg, st, 1).has_history
-
-
-def _extract_loop_carry_mult(cfg: dict, st, n_layers: int, loop_passes: dict[int, int], hc_mult: int) -> int:
-    """Compute exact carried-stream width multiplier W/D via ``settings.compute_carry_spec``."""
-    from fitq.convert.settings import compute_carry_spec
-
-    spec = compute_carry_spec(cfg, st, n_layers)
-    return max(int(hc_mult), spec.carry_mult) if (loop_passes or spec.has_history) else max(1, int(hc_mult))
-
-
-def _extract_moe_params(cfg: dict, st) -> tuple[int, int]:
-    """Return (topk, n_experts) from ModelSettings/config.json; (0, 0) for dense models."""
-    tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
-    n_exp = 0
-    topk = 0
-    if st is not None:
-        n_exp = int(st.value(tc, "num_experts", 0) or 0)
-        topk = int(st.value(tc, "experts_per_token", 0) or 0)
-    if n_exp <= 0:
-        for k in ("num_experts", "n_routed_experts", "num_local_experts", "moe_num_experts"):
-            if tc.get(k):
-                n_exp = int(tc[k])
-                break
-    if topk <= 0:
-        for k in ("num_experts_per_tok", "experts_per_token", "top_k", "moe_top_k"):
-            if tc.get(k):
-                topk = int(tc[k])
-                break
-    return topk, n_exp
-
-
-def _effective_weight_shape(name: str, shape: list[int], dtype: str, all_tensors: dict[str, dict] | None = None) -> list[int]:
-    """Return logical weight shape for packed FP4/NVFP4/MXFP4 source tensors (U8/I8 packing 2 nibbles along last dim).
-
-    Detects:
-      - NVFP4: U8 + companion ``<name>_scale`` (F8_E4M3, block 1x16 => ``sc[-1] * 8 == shape[-1]``)
-      - MXFP4: U8/I8 + companion ``<name>_scale`` or ``<base>.scale`` (U8/F8_E8M0, block 1x32 => ``sc[-1] * 16 == shape[-1]``)
-    """
-    if dtype.upper() in ("U8", "UINT8", "I8", "INT8") and len(shape) >= 2:
-        lo = name.lower()
-        if dtype.upper() in ("U8", "UINT8") and ("nvfp4" in lo or "fp4" in lo or "blocks" in lo):
-            return [*shape[:-1], shape[-1] * 2]
-        if all_tensors is not None:
-            sc_cands = [f"{name}_scale"]
-            if name.endswith(".weight"):
-                sc_cands.append(name[:-len(".weight")] + ".scale")
-            for sc_key in sc_cands:
-                sc = all_tensors.get(sc_key)
-                if sc is None:
-                    continue
-                sdt = str(sc.get("dtype", "")).upper()
-                sc_shape = sc.get("shape") or []
-                if len(sc_shape) != len(shape):
-                    continue
-                if sdt in ("F8_E4M3", "E4M3") and sc_shape[-1] * 8 == shape[-1]:
-                    return [*shape[:-1], shape[-1] * 2]
-                if sdt in ("U8", "UINT8", "F8_E8M0", "E8M0") and sc_shape[-1] * 16 == shape[-1]:
-                    return [*shape[:-1], shape[-1] * 2]
-    return list(shape)
-
-
-def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = None) -> bool:
-    """True for FP8 / NVFP4 / MXFP4 / MXFP8 source checkpoint quantization scale/amax sidecar tensors."""
-    lo = name.lower()
-    if lo.endswith(".scale"):
-        # Distinguish quantization sidecars (e.g. wkv.scale alongside wkv.weight) from genuine model parameters
-        # (e.g. Ergo's post_attention_residual.scale / expert_output_norm.scale with no .weight sibling).
-        if all_tensors is not None:
-            return (name[:-len(".scale")] + ".weight") in all_tensors
-        return True
-    return lo.endswith((
-        "_scale", "_scales", "_scale_inv", ".weight_scale", "_weight_scale",
-        ".weight_scale_inv", ".input_scale", ".scale_inv", "_amax", ".amax",
-        ".weight_scale_2", "_weight_scale_2", "_scale_2", "_outer_scale_denominator",
-    ))
-
-
-def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
-    """Inspect ``config.json`` + safetensors headers only and build allocation units & memory metadata."""
-    model_dir = Path(model_dir)
-    cfg_path = model_dir / "config.json"
-    if not cfg_path.is_file():
-        raise AutoMapError(f"{model_dir}: config.json not found")
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    tensors = read_safetensors_headers(model_dir)
-
-    st = None
-    try:
-        from fitq.convert.settings import SettingsError, for_model
-        st = for_model(model_dir, model_settings)
-    except SettingsError:
-        if model_settings is not None:
-            raise
-        st = None
-
-    from fitq.convert.roles import PACKED_ROLES, UnknownRole
-    from fitq.convert.widthmap import fused_kind
-
-    total_params = 0
-    fixed_text_non_head_bytes = 0.0
-    replicated_text_vram_bytes = 0.0
-    host_table_bytes = 0.0
-    vision_bytes_exact = 0.0
-    vision_bytes_int8 = 0.0
-    vision_vram_bytes_int8 = 0.0
-    mtp_bytes_keep = 0.0
-    has_vision = False
-    has_mtp = False
-    has_table = False
-    role_params: Counter[str] = Counter()
-    layer_params: Counter[int] = Counter()
-    max_linear_dim = 0
-
-    embed_shape: list[int] | None = None
-    embed_bytes_int8 = 0.0
-    embed_bytes_exact = 0.0
-    lm_head_shape: list[int] | None = None
-    lm_head_key: str | None = None
-    pinned_non16_exact: list[str] = []
-
-    # dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim)
-    dense_items: dict[tuple[int, str, str], tuple[str, str, int, int, int]] = {}
-    # expert_items[(layer, map_key)] = [numel, out_rows, n_exp_seen, in_dim]
-    expert_items: dict[tuple[int, str], list[int]] = {}
-    max_layer = -1
-
-    for name, meta in sorted(tensors.items()):
-        if _is_quant_scale_sidecar(name, tensors):
-            continue
-        raw_shape = meta["shape"]
-        dtype = meta["dtype"]
-        shape = _effective_weight_shape(name, raw_shape, dtype, tensors)
-        numel = math.prod(shape) if shape else 0
-        if numel <= 0:
-            continue
-
-        st_role = None
-        st_kind = None
-        if st is not None:
-            try:
-                st_role, st_kind = st.classify(name)
-            except UnknownRole:
-                st_role = None
-
-        if st_role is not None:
-            role = _map_settings_role(st_role)
-            mappable = (st_role in PACKED_ROLES) and (st.layer_of(name) is not None)
-            layer = st.layer_of(name)
-            layer_pfx = st.layer_prefix(layer) if layer is not None else None
-        else:
-            role, st_kind = _fallback_classify(name)
-            if role == "quant_meta":
-                continue
-            m_lay = _LAYER_RX.match(name)
-            layer = int(m_lay.group(2)) if m_lay else None
-            layer_pfx = m_lay.group(1) if m_lay else None
-            mappable = (role in ("attn", "indexer", "linear_attn", "shared", "mixer", "ple_proj", "mlp", "experts")) and (
-                layer is not None
-            )
-
-        # Pin any tiny (min(shape) < 16) or non-16-aligned 2D/3D matrix to exact so unfamiliar
-        # checkpoints never break 16-alignment or quantize tiny gates/projections.
-        if mappable and _is_non16_or_tiny_2d(shape):
-            mappable = False
-            role = "other"
-            st_kind = "exact"
-            pinned_non16_exact.append(name)
-
-        total_params += numel
-        role_params[role] += numel
-        is_host_only = (
-            role in ("table", "vision", "mtp")
-            or (st is not None and st.host_side(name))
-        )
-        if layer is not None and not is_host_only:
-            layer_params[layer] += numel
-
-        if not mappable or layer is None or layer_pfx is None:
-            # Always compute FITQ target storage from shape (NEVER assuming source checkpoint is 2B BF16!)
-            if role == "embed":
-                embed_shape = list(shape)
-                emb_b = float(mem.tensor_storage_bytes(shape, rules.EMBEDDING_DEFAULT))
-                emb_b_exact = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
-                embed_bytes_int8 += emb_b
-                embed_bytes_exact += emb_b_exact
-                fixed_text_non_head_bytes += emb_b
-                replicated_text_vram_bytes += emb_b
-            elif role == "lm_head":
-                lm_head_shape = list(shape)
-                lm_head_key = name[:-len(".weight")] if name.endswith(".weight") else name
-            elif role == "vision":
-                has_vision = True
-                b_ex = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
-                vision_bytes_exact += b_ex
-                if name.endswith(".weight") and len(shape) == 2:
-                    vision_bytes_int8 += float(mem.tensor_storage_bytes(shape, "int8row"))
-                    vision_vram_bytes_int8 += float(mem.tensor_storage_bytes(shape, "exact", dtype="BF16"))
-                else:
-                    vision_bytes_int8 += b_ex
-                    vision_vram_bytes_int8 += b_ex
-            elif role == "mtp":
-                has_mtp = True
-                if st_kind == "packed":
-                    mtp_bytes_keep += float(mem.tensor_storage_bytes(shape, "packed", bits=4.0))
-                else:
-                    mtp_bytes_keep += float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
-            elif role == "table":
-                # Host-side PLE n-gram lookup table: defaults to int8row (0 GPU VRAM)
-                has_table = True
-                host_table_bytes += float(mem.tensor_storage_bytes(shape, rules.TABLE_DEFAULT))
-            elif st is not None and st.host_side(name):
-                host_table_bytes += float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
-            else:
-                ex_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
-                fixed_text_non_head_bytes += ex_b
-                replicated_text_vram_bytes += ex_b
-            continue
-
-        max_layer = max(max_layer, layer)
-        if st is not None and st.caps.checkpoint_transposes and len(shape) >= 2:
-            rel = name[len(layer_pfx):] if name.startswith(layer_pfx) else name
-            for tx_match, tx_when in st.caps.checkpoint_transposes:
-                if rel == tx_match:
-                    if tx_when == "always":
-                        shape = [*shape[:-2], shape[-1], shape[-2]]
-                    elif tx_when == "non_blockfp":
-                        has_bfp = (
-                            any(sc in tensors for sc in (f"{name}_scale", f"{name}_scale_inv", f"{name}_scales", f"{name}.scale"))
-                            or dtype.upper() in ("U8", "UINT8", "I8", "INT8", "F8_E4M3", "F8_E5M2")
-                        )
-                        if not has_bfp:
-                            shape = [*shape[:-2], shape[-1], shape[-2]]
-                    break
-        if len(shape) >= 2:
-            max_linear_dim = max(max_linear_dim, int(shape[-1]), int(shape[-2]))
-
-        if role == "experts":
-            xm = st.experts_module if st is not None else "mlp.experts"
-            pe = _PER_EXPERT_RX.match(name)
-            if pe:
-                tok = pe.group(3)
-                kind = "down" if tok in ("down", "w2") else "gate_up"
-                mkey = f"{layer_pfx}{xm}.{kind}"
-                out_rows = shape[0] if len(shape) >= 2 else 0
-                in_dim = shape[1] if len(shape) >= 2 else 0
-            else:
-                if st is not None:
-                    kind = fused_kind(st, name)
-                else:
-                    kind = "gate_up" if ("gate_up" in name or "w13" in name) else "down"
-                mkey = f"{layer_pfx}{xm}.{kind}"
-                out_rows = (shape[0] * shape[1]) if len(shape) == 3 else (shape[0] if len(shape) >= 2 else 0)
-                in_dim = shape[-1] if len(shape) >= 2 else 0
-            rec = expert_items.setdefault((layer, mkey), [0, 0, 0, in_dim, set()])
-            rec[0] += numel
-            rec[1] += out_rows
-            if pe:
-                rec[4].add(pe.group(2))
-                rec[2] = len(rec[4])
-            else:
-                rec[2] = max(rec[2], shape[0] if len(shape) == 3 else 1)
-            rec[3] = max(rec[3], in_dim)
-        else:
-            key = name[:-len(".weight")] if name.endswith(".weight") else name
-            local_mod = key[len(layer_pfx):] if key.startswith(layer_pfx) else key
-            out_rows = shape[0] if len(shape) >= 2 else 0
-            in_dim = shape[1] if len(shape) >= 2 else 0
-            dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim)
-
-    tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
-    n_layers = int(tc.get("num_hidden_layers") or tc.get("n_layer") or (max_layer + 1 if max_layer >= 0 else 1))
-    if max_layer >= 0:
-        n_layers = max(n_layers, max_layer + 1)
-    hidden_size = int(tc.get("hidden_size") or tc.get("d_model") or 0)
-
-    # Tied-embedding fix: when tie_word_embeddings=true OR embed_tokens is present without lm_head,
-    # FITQ unties lm_head into its own record (plain8 or t6) — account for its disk & GPU VRAM bytes!
-    tied_cfg = bool(tc.get("tie_word_embeddings", False) or cfg.get("tie_word_embeddings", False))
-    tied_lm_head_added = False
-    if lm_head_shape is None and embed_shape is not None and (tied_cfg or True):
-        lm_head_shape = list(embed_shape)
-        if st is not None and st.head_name:
-            lm_head_key = st.head_name[:-len(".weight")] if st.head_name.endswith(".weight") else st.head_name
-        else:
-            lm_head_key = "lm_head"
-        tied_lm_head_added = True
-        role_params["lm_head"] += math.prod(lm_head_shape)
-
-    lm_head_16_aligned = bool(
-        lm_head_shape is not None
-        and len(lm_head_shape) >= 2
-        and int(lm_head_shape[0]) % 16 == 0
-        and int(lm_head_shape[1]) % 16 == 0
-    )
-    lm_head_default_kind = rules.HEAD_FAST_DEFAULT if lm_head_16_aligned else "int8row"
-    lm_head_bytes_plain8 = (
-        float(mem.tensor_storage_bytes(lm_head_shape, lm_head_default_kind)) if lm_head_shape is not None else 0.0
-    )
-    fixed_text_vram_bytes = fixed_text_non_head_bytes + lm_head_bytes_plain8
-
-    is_moe = bool(expert_items) or bool(st is not None and st.moe)
-    topk, n_experts = _extract_moe_params(cfg, st)
-    if is_moe and (n_experts <= 0 or topk <= 0):
-        inferred_e = max((v[2] for v in expert_items.values()), default=0)
-        n_experts = max(n_experts, inferred_e, 8)
-        topk = max(topk, min(2, n_experts))
-
-    engine_groups = st.engine_groups if st is not None else (
-        ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
-        ("mlp.gate_proj", "mlp.up_proj"),
-        ("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"),
-        ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z"),
-    )
-    group_of_local: dict[str, tuple[str, ...]] = {}
-    for grp in engine_groups:
-        for member in grp:
-            group_of_local[member] = grp
-
-    role_weights = ROLE_IMPORTANCE_MOE if is_moe else ROLE_IMPORTANCE_DENSE
-    loop_passes = _extract_loop_passes(cfg, st, n_layers)
-    moe_always_read_boost = (
-        min(25.0, (float(n_experts) / float(max(1, topk))) ** 0.85)
-        if (is_moe and n_experts > topk > 0)
-        else 1.0
-    )
-    units: list[AllocUnit] = []
-    col_sharded_dims: list[int] = []
-    row_sharded_dims: list[int] = []
-
-    grouped_dense: dict[tuple[int, str, tuple[str, ...]], list[tuple[str, str, int, int, str, int]]] = {}
-    for (layer, layer_pfx, local_mod), (role, key, numel, out_rows, in_dim) in sorted(dense_items.items()):
-        grp = group_of_local.get(local_mod, (local_mod,))
-        grouped_dense.setdefault((layer, layer_pfx, grp), []).append((role, key, numel, out_rows, local_mod, in_dim))
-
-    for (layer, _lpfx, grp), members in sorted(grouped_dense.items()):
-        roles = [m[0] for m in members]
-        role = max(roles, key=lambda r: role_weights.get(r, 1.0))
-        keys = tuple(sorted(m[1] for m in members))
-        numel = sum(m[2] for m in members)
-        out_rows = sum(m[3] for m in members)
-        in_dim = max(m[5] for m in members)
-        tp_spec = st.caps.tp_spec if st is not None else None
-        is_col = any(is_tp_col_sharded(f"L{layer}.in.{m[4]}", tp_spec=tp_spec) for m in members)
-        if is_col and in_dim > 0:
-            col_sharded_dims.append(in_dim)
-        for m in members:
-            if is_tp_row_sharded(f"L{layer}.out.{m[4]}", tp_spec=tp_spec) and m[3] > 0:
-                row_sharded_dims.append(m[3])
-        dm = _depth_multiplier(layer, n_layers)
-        p_mult = loop_passes.get(layer, 1)
-        # M1: Output projection boost covers down_proj, Mixtral w2, and GPT/Falcon fc2
-        sub_mult = 1.12 if (role in ("mlp", "shared") and any(t in m[4] for m in members for t in ("down_proj", ".w2", "w2.", "fc2"))) else 1.0
-        # M2: Super-linear looped pass scaling (passes**1.4 for attn/linear_attn, passes**1.2 for mlp/shared)
-        pass_scale = (float(p_mult) ** 1.4) if role in ("attn", "linear_attn") else (float(p_mult) ** 1.2)
-        imp = role_weights.get(role, 1.0) * moe_always_read_boost * dm * sub_mult * pass_scale
-        uid = f"L{layer}.{grp[0]}"
-        units.append(AllocUnit(
-            uid=uid, layer=layer, role=role, keys=keys, numel=numel, out_rows=out_rows,
-            importance=imp, is_expert=False, passes=p_mult, in_dim=in_dim, is_col_sharded=is_col,
-        ))
-
-    for (layer, mkey), (numel, out_rows, _cnt, in_dim, _eids) in sorted(expert_items.items()):
-        dm = _depth_multiplier(layer, n_layers)
-        p_mult = loop_passes.get(layer, 1)
-        is_down = mkey.endswith(".down")
-        if is_down and in_dim > 0:
-            col_sharded_dims.append(in_dim)
-        elif not is_down and out_rows > 0:
-            per_exp_out = out_rows // max(1, _cnt)
-            if per_exp_out > 0:
-                row_sharded_dims.append(per_exp_out)
-        sub_mult = 1.15 if is_down else 1.0
-        # M2: Super-linear looped pass scaling for experts (passes**1.2)
-        pass_scale = float(p_mult) ** 1.2
-        imp = role_weights["experts"] * dm * sub_mult * pass_scale
-        uid = f"L{layer}.experts.{'down' if is_down else 'gate_up'}"
-        units.append(AllocUnit(
-            uid=uid, layer=layer, role="experts", keys=(mkey,), numel=numel, out_rows=out_rows,
-            importance=imp, is_expert=True, passes=p_mult, in_dim=in_dim, is_col_sharded=is_down,
-        ))
-
-    if not units:
-        raise AutoMapError(f"{model_dir}: no mappable transformer weight tensors found in safetensors headers")
-
-    lm_head_unit: AllocUnit | None = None
-    if lm_head_shape is not None and len(lm_head_shape) >= 2:
-        lm_head_unit = AllocUnit(
-            uid="head",
-            layer=-1,
-            role="lm_head",
-            keys=(lm_head_key or "lm_head",),
-            numel=math.prod(lm_head_shape),
-            out_rows=int(lm_head_shape[0]),
-            importance=role_weights["lm_head"] * moe_always_read_boost,
-            is_expert=False,
-            passes=1,
-            in_dim=int(lm_head_shape[1]),
-            is_col_sharded=False,
-        )
-
-    from fitq.convert.settings import compute_carry_spec
-
-    kv_spec = mem.extract_kv_spec(cfg, st)
-    max_layer_p = max(layer_params.values(), default=0)
-    carry = compute_carry_spec(cfg, st, n_layers)
-    hc_mult = carry.hc_mult
-    n_apps = carry.n_apps
-    has_history = carry.has_history
-    carry_mult = carry.carry_mult
-
-    return {
-        "model_dir": str(model_dir), "model_settings": st.name if st is not None else None,
-        "settings": st, "config": cfg, "kv_spec": kv_spec, "n_layers": n_layers, "n_apps": n_apps,
-        "hc_mult": hc_mult, "has_history": has_history, "carry_mult": carry_mult,
-        "hidden_size": hidden_size, "is_moe": is_moe, "topk": topk, "n_experts": n_experts,
-        "loop_passes": loop_passes, "total_params": total_params,
-        "mapped_params": sum(u.numel for u in units),
-        "fixed_text_vram_bytes": fixed_text_vram_bytes,
-        "fixed_text_non_head_bytes": fixed_text_non_head_bytes,
-        "replicated_text_vram_bytes": replicated_text_vram_bytes, "embed_shape": embed_shape,
-        "embed_bytes_by_mode": {"int8row": embed_bytes_int8, "exact": embed_bytes_exact},
-        "lm_head_shape": lm_head_shape, "lm_head_16_aligned": lm_head_16_aligned,
-        "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
-        "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
-        "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
-        "has_table": has_table, "table_mode": rules.TABLE_DEFAULT if has_table else None,
-        "has_vision": has_vision, "has_mtp": has_mtp,
-        "vision_bytes_by_mode": {"omit": 0.0, "int8": vision_bytes_int8, "exact": vision_bytes_exact},
-        "vision_vram_bytes_by_mode": {"omit": 0.0, "int8": vision_vram_bytes_int8, "exact": vision_bytes_exact},
-        "mtp_bytes_by_mode": {"omit": 0.0, "keep": mtp_bytes_keep},
-        "fixed_bytes": fixed_text_vram_bytes + host_table_bytes + vision_bytes_int8,
-        "pinned_non16_exact": pinned_non16_exact,
-        "col_sharded_dims": sorted(set(col_sharded_dims)), "row_sharded_dims": sorted(set(row_sharded_dims)),
-        "max_layer_params": max_layer_p, "max_linear_dim": max_linear_dim,
-        "role_params": dict(sorted(role_params.items())), "units": units,
-    }
+from fitq.budget.inspect_model import (
+    ALLOCATION_SOURCE,
+    ALLOCATION_SOURCE_FAST,
+    ALLOCATION_SOURCE_SENS,
+    AllocUnit,
+    AutoMapError,
+    ROLE_IMPORTANCE_DENSE,
+    ROLE_IMPORTANCE_MOE,
+    VALID_ALLOC,
+    VALID_EMBEDDING,
+    VALID_MTP,
+    VALID_TABLE,
+    VALID_VISION,
+    WIDTHMAP_FORMAT,
+    _LAYER_RX,
+    _PE_FRAC_MEAN_WIDTHS,
+    _PER_EXPERT_RX,
+    _depth_multiplier,
+    _effective_weight_shape,
+    _extract_has_history,
+    _extract_loop_carry_mult,
+    _extract_loop_passes,
+    _extract_moe_params,
+    _fallback_classify,
+    _is_non16_or_tiny_2d,
+    _is_quant_scale_sidecar,
+    _map_settings_role,
+    _width_bits,
+    inspect_model,
+    nearest_valid_bits,
+    read_safetensors_headers,
+)
 
 
 def _collect_sensitivity_files(p: Path) -> list[Path]:
@@ -1036,6 +379,7 @@ _BITS_TO_WIDTH_STR: dict[float, str] = {
 _DIRICHLET_PSEUDOCOUNT_FRAC: float = 0.15
 # Empirical-Bayes pseudo-hits for per-hit routed output-perturbation energy shrinkage
 _ROUTED_ENERGY_SHRINK_HITS: float = 16.0
+_ROUTED_ENERGY_MAX_MEDIAN_MULT: float = 20.0
 _EXPERT_ROLE_MSE_CACHE: dict[str, dict[str, float]] | None = None
 
 
@@ -1205,7 +549,13 @@ def _compute_per_expert_routed_energy_weight(
         med_hit = float(np.median(raw_hit))
         if med_hit <= 0.0 and float(ene_arr.sum()) <= 0.0:
             continue
-        hit_sm = (ene_arr + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
+        nz_hit = raw_hit[raw_hit > 0.0]
+        cap_med = float(np.median(nz_hit)) if nz_hit.size > 0 else 0.0
+        if cap_med > 0.0:
+            ene_eff = np.minimum(ene_arr, (_ROUTED_ENERGY_MAX_MEDIAN_MULT * cap_med) * cnt_arr)
+        else:
+            ene_eff = ene_arr
+        hit_sm = (ene_eff + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
         l2_sm = float(np.linalg.norm(hit_sm))
         if l2_sm <= 1e-30:
             continue
@@ -1234,6 +584,7 @@ def _evaluate_per_expert_option(
     max_weight: float = 0.7,
     beta: float = 0.5,
     usage_res: tuple[list[float], list[float]] | None = None,
+    allowed_widths: tuple[str, ...] | None = None,
 ) -> dict | None:
     """Solve & price a per-expert MoE option at mean width ``layer_width``.
 
@@ -1302,6 +653,8 @@ def _evaluate_per_expert_option(
         w for w in _PEREXPERT_CAND_WIDTHS
         if min_bits - 1e-9 <= WIDTH_BITS[w] <= max_bits + 1e-9
     ]
+    if allowed_widths:
+        cands = [w for w in cands if w in allowed_widths]
     if (
         len(cands) <= 1
         or target_mean <= WIDTH_BITS[cands[0]] + 1e-9
@@ -1402,6 +755,7 @@ def _allowed_for_unit(
     alloc: str = "fast",
     floor_relax: int = 0,
     end_floor_relax: int = 0,
+    role_widths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Delegate allowed Option-2 widths to canonical ``fitq.budget.rules.allowed_widths_for_unit``."""
     return rules.allowed_widths_for_unit(
@@ -1414,6 +768,7 @@ def _allowed_for_unit(
         cap_level=cap_level,
         floor_relax=floor_relax,
         end_floor_relax=end_floor_relax,
+        role_widths=role_widths,
     )
 
 
@@ -1422,23 +777,44 @@ def generate(
     vram_gib: float | None = None, uniform_bits: int | float | None = None, cards: int = 1,
     context_tokens: int = 4096, users: int = 1, kv_dtype: str = "bf16", reserve_gib: float = 2.0,
     drafter: str | float | None = "none", include_vision_vram: bool = False, vision: str = "int8",
-    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, prefer_speed: bool = False,
+    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, table: str = rules.TABLE_DEFAULT,
+    prefer_speed: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None, quality: str = "max", per_expert: bool | None = None,
     per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
     per_expert_combine: str = "max", allow_lowbit: bool = True,
+    role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
+    vram_per_card: list[float] | tuple[float, ...] | None = None, parallel: str = "tp",
+    rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 Option-2 mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
+    try:
+        eff_role_widths = rules.parse_role_widths(role_widths)
+    except ValueError as e:
+        raise AutoMapError(str(e)) from None
     if sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits)) != 1:
         raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
     for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
-                             ("--embedding", embedding, VALID_EMBEDDING), ("--alloc", alloc, VALID_ALLOC)):
+                             ("--embedding", embedding, VALID_EMBEDDING), ("--table", table, VALID_TABLE),
+                             ("--alloc", alloc, VALID_ALLOC)):
         if val not in valid:
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
     if cards < 1:
         raise AutoMapError(f"--cards {cards}: must be >= 1")
+    eff_parallel = str(parallel or "tp").lower()
+    if eff_parallel not in ("tp", "pp"):
+        raise AutoMapError(f"--parallel must be 'tp' or 'pp', got {parallel!r}")
+    eff_vram_cards: list[float] | None = [float(v) for v in vram_per_card] if vram_per_card is not None else None
+    if eff_vram_cards is not None:
+        if len(eff_vram_cards) != cards:
+            raise AutoMapError(f"--cards {cards} does not match {len(eff_vram_cards)} entries in --vram")
+        if eff_parallel == "tp" and mem.is_asymmetric_vram(eff_vram_cards):
+            raise AutoMapError("asymmetric --vram requires --parallel pp")
+    elif eff_parallel == "pp" and vram_gib is not None:
+        eff_vram_cards = [float(vram_gib)] * cards
 
-    eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else cards)
+    eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else (1 if eff_parallel == "pp" else cards))
+    eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
     norm_uniform_bits: int | float | None = parse_bits(uniform_bits) if uniform_bits is not None else None
     if bpw is not None and (isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (2.0 <= float(bpw) <= 8.0)):
         raise AutoMapError(f"--bpw {bpw}: must be a finite number in [2.0, 8.0]")
@@ -1483,6 +859,22 @@ def generate(
     # M4: Under --bpw mode, keep lm_head outside the trunk byte budget so head savings never distort trunk bpw!
     # Under --target-gb / --vram, lm_head competes directly inside the DP so head savings spill into trunk.
     head_in_dp = bool(head_in_solver and lm_head_unit is not None and bpw is None)
+    pinned_head_w: str | None = None
+    if "lm_head" in eff_role_widths and not head_in_dp:
+        if lm_head_unit is None:
+            raise AutoMapError("--role-widths lm_head=... requested, but model has no lm_head allocation unit")
+        lm_ws = eff_role_widths["lm_head"]
+        if len(lm_ws) != 1:
+            raise AutoMapError(
+                "--role-widths lm_head with multiple choices requires --target-gb or --vram with --quality max/--sensitivity; "
+                f"pass a single width (e.g. lm_head=t6 or lm_head=8) to pin lm_head explicitly (got {','.join(lm_ws)})"
+            )
+        pinned_head_w = lm_ws[0]
+        if pinned_head_w != "8" and (lm_head_unit.out_rows % 16 != 0 or lm_head_unit.in_dim % 16 != 0):
+            raise AutoMapError(
+                f"--role-widths lm_head={pinned_head_w}: lm_head shape ({lm_head_unit.out_rows}, {lm_head_unit.in_dim}) "
+                "is not 16-aligned for packed storage"
+            )
     solve_units: list[AllocUnit] = list(trunk_units) + ([lm_head_unit] if head_in_dp else [])
     all_priced_units: list[AllocUnit] = list(trunk_units) + ([lm_head_unit] if (head_in_solver and lm_head_unit is not None) else [])
 
@@ -1492,9 +884,18 @@ def generate(
     emb_delta_bytes = emb_selected_bytes - emb_default_bytes
     fixed_text_non_head: float = info["fixed_text_non_head_bytes"] + emb_delta_bytes
     lm_head_plain8_bytes: float = info["lm_head_bytes_plain8"]
-    fixed_text_bytes: float = fixed_text_non_head if head_in_dp else (fixed_text_non_head + lm_head_plain8_bytes)
+    lm_head_fixed_bytes: float = (
+        lm_head_unit.storage_bytes(pinned_head_w)
+        if (pinned_head_w is not None and lm_head_unit is not None)
+        else lm_head_plain8_bytes
+    )
+    fixed_text_bytes: float = fixed_text_non_head if head_in_dp else (fixed_text_non_head + lm_head_fixed_bytes)
     replicated_text_bytes: float = info["replicated_text_vram_bytes"] + emb_delta_bytes
-    host_table_bytes: float = info["host_table_bytes"]
+    tbl_bytes_map = info.get("table_bytes_by_mode")
+    if tbl_bytes_map is not None:
+        host_table_bytes: float = float(info.get("host_table_const_bytes", 0.0)) + float(tbl_bytes_map[table])
+    else:
+        host_table_bytes = info["host_table_bytes"]
     vis_disk_bytes: float = info["vision_bytes_by_mode"][vision]
     vis_vram_map = info.get("vision_vram_bytes_by_mode") or info["vision_bytes_by_mode"]
     vis_vram_bytes: float = 0.0 if vision == "omit" else vis_vram_map[vision]
@@ -1513,12 +914,21 @@ def generate(
     def _hard_min_w(u: AllocUnit) -> str:
         if u.role in rules.PLAIN8_PINNED_ROLES:
             return "8"
+        if u.role in eff_role_widths:
+            return eff_role_widths[u.role][0]
         if u.role == "lm_head":
             return "t6" if head_in_solver else "8"
         return "2"
 
+    def _hard_max_w(u: AllocUnit) -> str:
+        if u.role in rules.PLAIN8_PINNED_ROLES:
+            return "8"
+        if u.role in eff_role_widths:
+            return eff_role_widths[u.role][-1]
+        return "8"
+
     min_solve_storage = sum(u.storage_bytes(_hard_min_w(u)) for u in solve_units)
-    max_solve_storage = sum(u.storage_bytes("8") for u in solve_units)
+    max_solve_storage = sum(u.storage_bytes(_hard_max_w(u)) for u in solve_units)
     trunk_scale_total = sum(u.scale_bytes for u in trunk_units)
 
     end_floor_relax = 0
@@ -1555,6 +965,16 @@ def generate(
 
         solver_name = "uniform_bits"
     else:
+        def _allowed_for_unit_bound(
+            u: AllocUnit, is_moe_b: bool, prefer_speed_b: bool, cap_level_b: int = 0, *,
+            n_layers: int = 1, alloc: str = "fast", floor_relax: int = 0, end_floor_relax: int = 0,
+        ) -> tuple[str, ...]:
+            return _allowed_for_unit(
+                u, is_moe_b, prefer_speed_b, cap_level_b,
+                n_layers=n_layers, alloc=alloc, floor_relax=floor_relax,
+                end_floor_relax=end_floor_relax, role_widths=eff_role_widths,
+            )
+
         solver_name = "dp_knapsack"
         budget_res = resolve_targeting_budget(
             info=info, solve_units=solve_units, bpw=bpw, target_gb=target_gb, vram_gib=vram_gib,
@@ -1566,8 +986,9 @@ def generate(
             fixed_text_bytes=fixed_text_bytes, replicated_text_bytes=replicated_text_bytes,
             vis_disk_bytes=vis_disk_bytes, vis_vram_bytes=vis_vram_bytes,
             min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
-            lm_head_plain8_bytes=lm_head_plain8_bytes, head_in_dp=head_in_dp,
-            allowed_fn=_allowed_for_unit, error_cls=AutoMapError,
+            lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
+            allowed_fn=_allowed_for_unit_bound, error_cls=AutoMapError,
+            vram_per_card=eff_vram_cards, parallel=eff_parallel, embed_bytes=emb_selected_bytes,
         )
         target_bpw, target_solve_bytes = budget_res["target_bpw"], budget_res["target_solve_bytes"]
         strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
@@ -1581,7 +1002,7 @@ def generate(
         if sens_curves is not None:
             ratios: list[float] = []
             for u in all_priced_units:
-                u_al = allowed.get(u.uid) or _allowed_for_unit(
+                u_al = allowed.get(u.uid) or _allowed_for_unit_bound(
                     u, is_moe, prefer_speed, cap_level,
                     n_layers=n_layers, alloc=alloc, floor_relax=floor_relax, end_floor_relax=end_floor_relax,
                 )
@@ -1637,6 +1058,7 @@ def generate(
                         prefer_speed=prefer_speed, allow_lowbit=eff_pe_allow_lowbit,
                         combine=per_expert_combine, max_weight=per_expert_max_weight,
                         beta=per_expert_beta, usage_res=u_res,
+                        allowed_widths=eff_role_widths.get("experts"),
                     )
 
                 for w in base_al:
@@ -1691,6 +1113,8 @@ def generate(
     head_default_kind = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
     head_width = head_default_kind
     per_expert_applied = False
+    layer_w_bytes: list[float] = [max(0.0, fixed_text_non_head - emb_selected_bytes) / float(max(1, n_layers))] * max(1, n_layers)
+    lm_head_actual_bytes: float = 0.0 if info["tied_embeddings"] else lm_head_fixed_bytes
 
     for u in solve_units:
         w = allowed[u.uid][pos[u.uid]]
@@ -1701,7 +1125,8 @@ def generate(
             role_widths.setdefault(u.role, Counter())[cname] += 1
             read_1u += _active_read_bytes(u, w, 1, topk, n_experts)
             read_8u += _active_read_bytes(u, w, 8, topk, n_experts)
-            actual_solve_bytes += u.storage_bytes(w)
+            lm_head_actual_bytes = u.storage_bytes(w)
+            actual_solve_bytes += lm_head_actual_bytes
             continue
 
         pe_opt = pe_cache.get((u.uid, w)) if (use_per_expert and u.is_expert) else None
@@ -1723,6 +1148,8 @@ def generate(
             mapped_payload += unit_payload
             unit_storage = unit_payload + u.scale_bytes
             actual_solve_bytes += unit_storage
+            if 0 <= u.layer < len(layer_w_bytes):
+                layer_w_bytes[u.layer] += unit_storage
             # H4: True routing-weighted serving reads (hot experts are wider -> read_1u > uniform!)
             read_1u += float(pe_opt["read_1u"])
             read_8u += float(pe_opt["read_8u"])
@@ -1733,7 +1160,10 @@ def generate(
             read_8u += _active_read_bytes(u, w, 8, topk, n_experts, p_true=p_true_by_layer.get(u.layer))
             code_params[cname] += u.numel
             mapped_payload += u.payload_bytes(w)
-            actual_solve_bytes += u.storage_bytes(w)
+            u_sb = u.storage_bytes(w)
+            actual_solve_bytes += u_sb
+            if 0 <= u.layer < len(layer_w_bytes):
+                layer_w_bytes[u.layer] += u_sb
             if WIDTH_BITS[w] < 3.0:
                 lowbit_params += u.numel
             for k in u.keys:
@@ -1741,11 +1171,18 @@ def generate(
 
     cur_bytes = actual_solve_bytes
 
-    # Account for default lm_head when not inside solve_units (fast/unmeasured or --bpw mode)
-    if not head_in_dp and lm_head_plain8_bytes > 0.0:
-        read_1u += lm_head_plain8_bytes
-        read_8u += lm_head_plain8_bytes / 8.0
-        role_widths.setdefault("lm_head", Counter())[head_default_kind] += 1
+    # Account for default or explicitly pinned lm_head when not inside solve_units (fast/unmeasured or --bpw mode)
+    if not head_in_dp:
+        if pinned_head_w is not None and lm_head_unit is not None:
+            cname_h = WIDTH_CODE[pinned_head_w]
+            head_width = cname_h
+            read_1u += _active_read_bytes(lm_head_unit, pinned_head_w, 1, topk, n_experts)
+            read_8u += _active_read_bytes(lm_head_unit, pinned_head_w, 8, topk, n_experts)
+            role_widths.setdefault("lm_head", Counter())[cname_h] += 1
+        elif lm_head_plain8_bytes > 0.0:
+            read_1u += lm_head_plain8_bytes
+            read_8u += lm_head_plain8_bytes / 8.0
+            role_widths.setdefault("lm_head", Counter())[head_default_kind] += 1
 
     text_weights_bytes = fixed_text_bytes + cur_bytes
     predicted_disk_bytes = fixed_disk_bytes + cur_bytes
@@ -1758,12 +1195,22 @@ def generate(
         kv_spec=info["kv_spec"], context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
         cards=cards, vram_per_card_gib=vram_gib, reserve_gib=reserve_gib, drafter=drafter, hidden_size=info["hidden_size"],
     )
+    if eff_parallel == "pp" and eff_vram_cards is not None:
+        serving_vram = build_pp_serving_vram(
+            serving_vram=serving_vram, vram_per_card=eff_vram_cards, n_layers=n_layers,
+            layer_weights_bytes=layer_w_bytes, embed_bytes=emb_selected_bytes,
+            lm_head_bytes=lm_head_actual_bytes, vision_vram_bytes=vis_vram_bytes,
+            include_vision_vram=include_vision_vram, kv_spec=info["kv_spec"],
+            context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
+            reserve_gib=reserve_gib, drafter=drafter, hidden_size=info["hidden_size"],
+        )
 
     st_obj = info.get("settings")
     rec_cfg = st_obj.recipe if (st_obj is not None and hasattr(st_obj, "recipe") and isinstance(st_obj.recipe, dict)) else {}
     rot_in_max_cfg, rot_out_max_cfg = rec_cfg.get("rot_in_max"), rec_cfg.get("rot_out_max", 128)
+    col_in_cap = sharded_rot_in_cap(rot_in_max_cfg, eff_rot_in_sharded_max)
     native_tp = native_tp_compatibility(
-        [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=rot_in_max_cfg)) for k in info["col_sharded_dims"]],
+        [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=col_in_cap)) for k in info["col_sharded_dims"]],
         row_sharded=[(n_out, tp_safe_block(n_out, tp_div=eff_tp_safe, max_block=rot_out_max_cfg)) for n_out in info.get("row_sharded_dims", [])],
     )
 
@@ -1792,7 +1239,8 @@ def generate(
         "group_count": len(groups), "unit_count": len(trunk_units),
         "mapped_params": mapped_params, "total_params": total_params,
         "lowbit_params": lowbit_params, "needs_lowbit": needs_lowbit, "head_width": head_width,
-        "tied_embeddings": info["tied_embeddings"], "has_table": info["has_table"], "table_mode": info["table_mode"],
+        "tied_embeddings": info["tied_embeddings"], "has_table": info["has_table"],
+        "table_mode": table if info["has_table"] else None,
         "end_floor_relax": end_floor_relax, "floor_relax": floor_relax,
         "target_bpw": round(target_bpw, 4), "target_gb": target_gb_val, "target_vram_gib": vram_gib,
         "predicted_bpw": round(predicted_trunk_bpw, 4), "predicted_total_bpw": round(predicted_total_bpw, 4),
@@ -1810,7 +1258,15 @@ def generate(
         "active_read_gb_8u": round(read_8u / float(mem.GB), 6),
         "predicted_damage_proxy": round(total_damage, 6),
         "code_shares": code_shares, "role_widths": role_summary,
-        "tp_safe": eff_tp_safe, "native_tp": native_tp,
+        **({"role_width_constraints": {k: list(v) for k, v in sorted(eff_role_widths.items())}} if eff_role_widths else {}),
+        **({
+            "parallel": "pp",
+            "vram_per_card_gib": serving_vram["vram_per_card_gib"],
+            "pp_stages": serving_vram["pp_stages"],
+            "pp_layer_partition": serving_vram["pp_layer_partition"],
+            "vllm_pp_layer_partition": serving_vram["vllm_pp_layer_partition"],
+        } if eff_parallel == "pp" and "pp_stages" in serving_vram else {}),
+        "tp_safe": eff_tp_safe, "rot_in_sharded_max": eff_rot_in_sharded_max, "native_tp": native_tp,
         "serving_vram": serving_vram, "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
         "warnings": warnings,

@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.hout_plan import (
     BLK,
     BUILDER,
@@ -75,7 +76,7 @@ from fitq.convert.runner import (
     has_history_arch as _has_history,
     is_looped_arch as _is_looped,
 )
-from fitq.convert.sources import file_sha256, ids_sha256, pathfree
+from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, load_valid_mask, pathfree
 from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
 from fitq.convert.runtime.version import version
 from fitq.text.kl_mask import (
@@ -94,6 +95,7 @@ DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "
              "labels_k",         # what a result is of (labels_k: only K > 1 records it; absent = one draw)
              "position_weights",   # --position-weights (fitq.convert.posw): recorded only when given; absent = unweighted
              "kl_mask_sha256",     # assistant-only Fisher mask (--kl-mask auto): recorded only when active; absent = unmasked
+             "valid_mask_sha256",  # right-padded single-doc valid-token mask: recorded only when active; absent = all valid
              "width_map_sha256",   # --width-map: recorded only when given; absent = no width-map dense linear skipping
              "arith")              # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
 EXPERT_SUMS = ("Rg", "Ru", "Rd", "Ad")   # label-dependent expert sums (averaged over draws); gsum / n / ntok are not
@@ -242,7 +244,8 @@ EXPERT_MODES = ("off", "loop", "grouped_seq")
 
 def _gmm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """Rows of a sorted by group times b[g] ([G, K, N]) -> [rows, N] via ``F.grouped_mm`` on CUDA BF16."""
-    if (a.is_cuda and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+    if (a.is_cuda and not getattr(torch.version, "hip", None)
+            and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
             and hasattr(F, "grouped_mm") and a.shape[0] > 0
             and a.shape[-1] % 8 == 0 and b.shape[-1] % 8 == 0):
         return F.grouped_mm(a, b, offs=offs)
@@ -297,8 +300,8 @@ def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, c
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             h_c = _apply_expert_gate(ex, _gmm(hidden_states.index_select(0, tok[s0:s1]), gu_c.transpose(-2, -1), offs_c))
             y_all[s0:s1] = _gmm(h_c, dn_c.transpose(-2, -1), offs_c) * wts[s0:s1, None]
@@ -345,8 +348,8 @@ class _OffloadedGroupedExpertsFn(torch.autograd.Function):
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             x_c = hidden_states.index_select(0, tok[s0:s1]).detach().requires_grad_(need_x)
             w_c = wts[s0:s1].detach().requires_grad_(need_w)
@@ -430,7 +433,8 @@ def _set_experts(arch, block, mode: str) -> None:
         ex.forward = experts_grouped_forward.__get__(ex)
     elif mode == "loop":
         ex._force_loop = True
-    elif mode == "off" and torch.device(arch.dev).type == "cuda" and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
+    elif (mode == "off" and torch.device(arch.dev).type == "cuda" and not getattr(torch.version, "hip", None)
+          and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm")):
         if (hasattr(ex, "gate_up_proj") and hasattr(ex, "down_proj")
                 and ex.gate_up_proj.shape[1] % 8 == 0 and ex.gate_up_proj.shape[2] % 8 == 0
                 and ex.down_proj.shape[1] % 8 == 0 and ex.down_proj.shape[2] % 8 == 0):
@@ -557,7 +561,11 @@ class _ExpertStats:
             for e in range(self.E):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 != s1:
-                    _accum_expert(e, tok[s0:s1], wts[s0:s1], ex.gate_up_proj[e], ex.down_proj[e])
+                    _accum_expert(
+                        e, tok[s0:s1], wts[s0:s1],
+                        expert_to_device(ex.gate_up_proj[e], x.device),
+                        expert_to_device(ex.down_proj[e], x.device),
+                    )
             return
         from fitq.convert.arch import _offload_chunk_size
         chunk, dev = _offload_chunk_size(ex, self.E), x.device
@@ -565,8 +573,8 @@ class _ExpertStats:
             c1 = min(self.E, c0 + chunk)
             if offs_all[c0] == offs_all[c1]:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             for e in range(c0, c1):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 != s1:
@@ -583,8 +591,10 @@ class _Capture:
     def __init__(self, arch, module, moe_layer, prec: _Ieee, dev, what: str, init: dict | None = None,
                  sums: str = "ieee", experts_hout: bool = True, layer_idx: int | None = None,
                  width_map: dict[str, str] | None = None, experts_mode: str = "off",
-                 only_names: set[str] | None = None, fp64_gram: bool = False):
+                 only_names: set[str] | None = None, fp64_gram: bool = False,
+                 row_masks: torch.Tensor | None = None):
         self.prec, self.what, self.sums, self.fp64_gram = prec, what, sums, bool(fp64_gram)
+        self.row_masks = row_masks
         self.dense: dict[str, torch.Tensor] = {}
         lin = [
             (n, m) for n, m in module.named_modules()
@@ -648,18 +658,30 @@ class _Capture:
     def _fwd(self, name):
         def f(mod, inp, out):
             if out.requires_grad:
-                out.register_hook(self._bwd(name))
+                row_i = getattr(self._row, "i", None)
+                out.register_hook(self._bwd(name, row_i))
         return f
 
-    def _bwd(self, name):
+    def _bwd(self, name, row_i: int | None = None):
         def h(g):
             g2 = g.reshape(-1, g.shape[-1])
+            if self.row_masks is not None and row_i is not None:
+                rm = self.row_masks[row_i].reshape(-1).to(dtype=torch.bool)
+                if rm.numel() == g2.shape[0]:
+                    g2 = g2[rm.to(g2.device)]
+                elif rm.numel() > 0 and g2.shape[0] % rm.numel() == 0:
+                    g2 = g2[rm.repeat_interleave(g2.shape[0] // rm.numel()).to(g2.device)]
+                if g2.shape[0] == 0:
+                    if name not in self.dense:
+                        dt = torch.float64 if self.fp64_gram else torch.float32
+                        self.dense[name] = torch.zeros(g.shape[-1], g.shape[-1], dtype=dt, device=g.device)
+                    return
             acc = self.dense.get(name)
             if self.fp64_gram:
-                from fitq.convert.syrk import _fp64_gram
+                from fitq.convert.syrk import _fp64_gram_add_
                 if acc is None:
                     acc = self.dense[name] = torch.zeros(g2.shape[1], g2.shape[1], dtype=torch.float64, device=g2.device)
-                acc += _fp64_gram(g2)
+                _fp64_gram_add_(acc, g2)
                 return
             if acc is None:
                 acc = self.dense[name] = torch.zeros(g2.shape[1], g2.shape[1], device=g2.device)
@@ -679,7 +701,15 @@ class _Capture:
             raise HoutError(f"{self.what} row {i}: {len(rec)} expert calls / {len(dz)} MoE output gradients "
                             f"recorded, expected 1 / 1")
         xm, idx, w = rec[0]
-        self.pend.append((xm, idx, w, dz[0]))
+        dz0 = dz[0]
+        if self.row_masks is not None:
+            rm = self.row_masks[i].reshape(-1).to(dtype=torch.bool)
+            if rm.numel() == xm.shape[0]:
+                rm_dev = rm.to(xm.device)
+                xm, idx, w, dz0 = xm[rm_dev], idx[rm_dev], w[rm_dev], dz0[rm_dev]
+                if xm.shape[0] == 0:
+                    return
+        self.pend.append((xm, idx, w, dz0))
         if sum(p[0].shape[0] for p in self.pend) >= EXPERT_PEND:
             self.flush()
 
@@ -832,10 +862,23 @@ def _device_name(dev) -> str:
     return torch.cuda.get_device_name(d) if d.type == "cuda" else d.type
 
 
-def sampled_grad(logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None):
-    """dL/dlogits = softmax - onehot of sampled labels (blocked over GRAD_BLOCK tokens, optionally scaled per token)."""
+def sampled_grad(logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None,
+                 valid_mask: torch.Tensor | None = None):
+    """dL/dlogits = softmax - onehot of sampled labels (blocked over GRAD_BLOCK tokens, optionally scaled/masked per token)."""
     with torch.no_grad():
         T, dev = logits.shape[0], logits.device
+        if valid_mask is not None:
+            vm = valid_mask.reshape(-1).to(device=dev, dtype=torch.bool)
+            if vm.numel() != T:
+                raise HoutError(f"sampled_grad: valid_mask length {vm.numel()} != logits length {T}")
+            out_g = torch.zeros_like(logits)
+            active_idx = torch.nonzero(vm, as_tuple=False).squeeze(-1)
+            if active_idx.numel() == 0:
+                return out_g, 0.0
+            sub_scale = scale.to(dev).index_select(0, active_idx) if scale is not None else None
+            g_sub, ce = sampled_grad(logits.index_select(0, active_idx), gen_seed, sub_scale, valid_mask=None)
+            out_g.index_copy_(0, active_idx, g_sub)
+            return out_g, ce
         gen = torch.Generator(device=dev).manual_seed(gen_seed)
         out_g = torch.empty_like(logits)
         ce_parts: list[torch.Tensor] = []
@@ -860,7 +903,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
           row_threads: int = 1, experts: str = "loop", row_chunk: int | None = None, chunk_dir=None,
           sums: str = "ieee", segment: int = 1, grad_dir=None, keep_draws: bool = False,
           keep_work: bool = False, kl_mask: torch.Tensor | None = None,
-          width_map=None) -> Path:
+          width_map=None, valid_mask: torch.Tensor | None = None) -> Path:
     """Build layer-streamed output-side Fisher statistics for ``arch`` on ``ids`` into ``out_dir``."""
     t0 = _clock()
     deadline = None if budget_min is None else t0 + 60.0 * budget_min
@@ -905,11 +948,22 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         if tuple(posw["sqrt"].shape) != (N, S) or posw["sqrt"].dtype != torch.float32:
             raise HoutError(f"position weights {tuple(posw['sqrt'].shape)} {posw['sqrt'].dtype} for token rows {(N, S)}")
         sig["position_weights"] = json.loads(json.dumps(posw["rec"]))
+    if valid_mask is not None:
+        if not (torch.is_tensor(valid_mask) and valid_mask.ndim == 2 and tuple(valid_mask.shape) == (N, S)):
+            raise HoutError(f"valid_mask {tuple(getattr(valid_mask, 'shape', ()))} for token rows {(N, S)}")
+        valid_mask = valid_mask.detach().cpu().to(torch.bool).contiguous()
+        if bool(valid_mask.all().item()):
+            valid_mask = None
+        else:
+            sig["valid_mask_sha256"] = _mask_sha256(valid_mask)
     kl_scale: torch.Tensor | None = None
     if kl_mask is not None:
         if not (torch.is_tensor(kl_mask) and kl_mask.ndim == 2 and tuple(kl_mask.shape) == (N, S)):
             raise HoutError(f"kl_mask {tuple(getattr(kl_mask, 'shape', ()))} for token rows {(N, S)}")
-        kl_scale = _kl_mask_to_hout_scale(kl_mask)
+        eff_kl = (kl_mask.detach().cpu().to(torch.bool) & valid_mask) if valid_mask is not None else kl_mask
+        kl_scale = _kl_mask_to_hout_scale(eff_kl)
+        if valid_mask is not None:
+            kl_scale = kl_scale * valid_mask.float()
         sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
     if wm_sha is not None:
         sig["width_map_sha256"] = wm_sha
@@ -978,6 +1032,11 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     nchunks = -(-N // C)
     wdir = Path(st.setdefault("chunk_dir", str(chunk_dir) if chunk_dir is not None else None) or work)
     wdir.mkdir(parents=True, exist_ok=True)
+    if wdir != work and wdir.name.startswith("fitq-"):
+        from fitq.convert.runtime.ux import register_shm_cleanup_path, write_shm_owner_meta
+
+        write_shm_owner_meta(wdir, kind="hout")
+        register_shm_cleanup_path(wdir)
     if st_p.exists() and "grad_dir" not in st:
         grad_dir = None
     gdir = Path(st.setdefault("grad_dir", str(grad_dir) if grad_dir is not None else None) or wdir)
@@ -1175,6 +1234,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             _set_experts(arch, lay[l], experts)
         return lay
 
+    from fitq.convert.runtime.ux import RollingProgress
+    fwd_prog = RollingProgress(max(1, (L + SEG - 1) // SEG) if SEG > 1 else A, disk_path=out, unit="step")
+    bwd_prog = RollingProgress(max(1, (L + SEG - 1) // SEG) if SEG > 1 else A, disk_path=out, unit="step")
+
     def _step_fwd() -> None:
         """Unified forward step for both ``SEG == 1`` (incl. looped/history/row_threads) and ``SEG > 1``."""
         a = st["next"]
@@ -1222,8 +1285,11 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             HoutPhase.FWD, cur_next=a, gpar=st["gpar"], draw=st["draw"], chunk=st["chunk"],
             A=L if is_seg else A, K=K, nchunks=nchunks, mtp=mtp, seg_end=e if is_seg else None,
         ))
+        fwd_prog.record(st["secs"]["fwd"][-1])
+        fwd_stat = fwd_prog.format_status()
         log(f"hout: forward {tag}/{L}{'' if is_seg else ctag()} {st['secs']['fwd'][-1]:.0f}s "
-            f"(layer read {w1 - w0:.1f}s, rows {w2 - w1:.1f}s, files closed {w3 - w2:.1f}s)")
+            f"(layer read {w1 - w0:.1f}s, rows {w2 - w1:.1f}s, files closed {w3 - w2:.1f}s"
+            + (f"; {fwd_stat}" if fwd_stat else "") + ")")
 
     def _step_bwd() -> None:
         """Unified backward step for both ``SEG == 1`` (incl. looped/row_threads/chunks) and ``SEG > 1``."""
@@ -1244,12 +1310,15 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         guard("bwd", f"backward {ltag}")
         ts, w0 = _clock(), time.time()
         lay = seg_layers(seq_rev, nxt_pref)
+        r0_bwd, n_bwd = span()
+        bwd_masks = valid_mask[r0_bwd:r0_bwd + n_bwd] if valid_mask is not None else None
         init_by_l: dict[int, dict | None] = {}
         if is_seg:
             caps = {
                 l: _Capture(
                     arch, lay[l], lay[l], prec, dev, f"layer {l}", sums=sums,
                     experts_hout=(experts != "off"), layer_idx=l, width_map=wm_groups, experts_mode=experts,
+                    row_masks=bwd_masks,
                 )
                 for l in seq_rev
             }
@@ -1261,6 +1330,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 l0: _Capture(
                     arch, lay[l0], lay[l0], prec, dev, f"layer {l0}", init=init, sums=sums,
                     experts_hout=(experts != "off"), layer_idx=l0, width_map=wm_groups, experts_mode=experts,
+                    row_masks=bwd_masks,
                 )
             }
         w1 = time.time()
@@ -1356,25 +1426,34 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             if bad_by_l:
                 log(f"hout: layer-end is_gram_psd tripped on { {l: sorted(ns) for l, ns in bad_by_l.items()} }; "
                     f"recomputing tripped linear(s) in exact FP64")
-                for cap_l in caps.values():
+                for l_c, cap_l in caps.items():
                     cap_l._detach()
+                    for bn in bad_by_l.get(l_c, ()):
+                        cap_l.dense.pop(bn, None)
+                    for n_k, t_v in list(cap_l.dense.items()):
+                        if t_v.device.type != "cpu":
+                            cap_l.dense[n_k] = t_v.cpu()
+                free()
                 fb_caps = {
                     l: _Capture(
                         arch, lay[l], lay[l], prec, dev, f"layer {l} (fp64 fallback)",
                         init=init_by_l.get(l), sums="ieee", experts_hout=False,
                         only_names=bad_by_l.get(l, set()), fp64_gram=True,
+                        row_masks=bwd_masks,
                     )
                     for l in seq_rev
                 }
                 _run_bwd_pass(fb_caps, write_gout=None, record_fins=False)
-                from fitq.convert.syrk import is_gram_psd
+                from fitq.convert.syrk import _symmetrize_inplace, is_gram_psd
                 for l, bad_names in bad_by_l.items():
                     fb_caps[l]._detach()
                     for bn in bad_names:
-                        H64 = fb_caps[l].dense[bn]
+                        H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn))
                         H32 = H64.float()
-                        caps[l].dense[bn] = H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64
+                        caps[l].dense[bn] = (H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64).cpu()
+                        del H32, H64
                 del fb_caps
+                free()
         w2 = time.time()
         for fh in (gout, gin, src):
             if fh is not None:
@@ -1422,24 +1501,32 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 (work / "carry" / n_c).unlink(missing_ok=True)
                 st["carry"].pop(n_c)
             _atomic_json(st_p, st)
+        bwd_prog.record(st["secs"]["bwd"][-1])
+        bwd_stat = bwd_prog.format_status()
         log(f"hout: backward {ltag}{dtag}{tag_c} {st['secs']['bwd'][-1]:.0f}s (layer read {w1 - w0:.1f}s, rows "
-            f"{w2 - w1:.1f}s, files closed {w3 - w2:.1f}s, statistics + saved {w4 - w3:.1f}s) -> {p}")
+            f"{w2 - w1:.1f}s, files closed {w3 - w2:.1f}s, statistics + saved {w4 - w3:.1f}s"
+            + (f"; {bwd_stat}" if bwd_stat else "") + f") -> {p}")
 
     def _step_head_or_mtp(is_mtp: bool) -> None:
         kind = "mtp" if is_mtp else "head"
         guard(kind, "MTP statistics" if is_mtp else "head gradient")
         ts, k = _clock(), st["draw"]
         dtag = f" (label draw {k + 1}/{K})" if K > 1 else ""
-        W, src, r0 = arch.head_weight().to(dev, arch.dtype), X(A), span()[0]
+        W, src, (r0, n_c) = arch.head_weight().to(dev, arch.dtype), X(A), span()
         acc_key, ce_key, draws_key = ("ce_mtp_acc", "ce_mtp", "ce_mtp_draws") if is_mtp else ("ce_acc", "ce", "ce_draws")
         ce = st[acc_key][k] if st["chunk"] else 0.0
         mtp_init = carry_in("mtp.pt", k) if is_mtp else None
+        mtp_masks = (
+            (valid_mask[r0:r0 + n_c, :-1] & valid_mask[r0:r0 + n_c, 1:])
+            if (is_mtp and valid_mask is not None and S > 1)
+            else (valid_mask[r0:r0 + n_c] if (is_mtp and valid_mask is not None) else None)
+        )
         if is_mtp:
             m = arch.build_mtp()
             _set_experts(arch, arch.mtp_layer(m), experts)
             cap = _Capture(arch, m, arch.mtp_layer(m), prec, dev, "MTP", init=mtp_init,
                            sums=sums, experts_hout=(experts != "off"), layer_idx=-1,
-                           width_map=None, experts_mode=experts)
+                           width_map=None, experts_mode=experts, row_masks=mtp_masks)
             g0, fin = None, _FiniteRows("MTP row {i}: non-finite gradient")
         else:
             m = cap = None
@@ -1453,7 +1540,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 cap.set_row(i)
                 with torch.enable_grad():
                     logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
-                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD + k * LABEL_DRAW_ADD)
+                row_vm = mtp_masks[i] if mtp_masks is not None else None
+                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD + k * LABEL_DRAW_ADD,
+                                           valid_mask=row_vm)
             else:
                 x = h.detach().requires_grad_(True)
                 with torch.enable_grad():
@@ -1461,7 +1550,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 row_sc = None if posw is None else posw["sqrt"][r0 + i]
                 if kl_scale is not None:
                     row_sc = kl_scale[r0 + i] if row_sc is None else (row_sc * kl_scale[r0 + i])
-                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + k * LABEL_DRAW_ADD, row_sc)
+                row_vm = valid_mask[r0 + i] if valid_mask is not None else None
+                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + k * LABEL_DRAW_ADD, row_sc,
+                                           valid_mask=row_vm)
             ce += c_val
             logits.backward(grad)
             fin.add(r0 + i, x.grad)
@@ -1477,7 +1568,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 log(f"hout: MTP layer-end is_gram_psd tripped on {sorted(bad_mtp)}; recomputing in exact FP64")
                 cap._detach()
                 fb_cap = _Capture(arch, m, arch.mtp_layer(m), prec, dev, "MTP (fp64 fallback)", init=mtp_init,
-                                  sums="ieee", experts_hout=False, only_names=bad_mtp, fp64_gram=True)
+                                  sums="ieee", experts_hout=False, only_names=bad_mtp, fp64_gram=True,
+                                  row_masks=mtp_masks)
                 for i, h in enumerate(state_rows(A) if compact_history else src.rows(dev)):
                     row_guard("MTP statistics (fp64 fallback)")
                     with torch.no_grad():
@@ -1486,7 +1578,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     fb_cap.set_row(i)
                     with torch.enable_grad():
                         logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
-                    grad, _ = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD + k * LABEL_DRAW_ADD)
+                    row_vm = mtp_masks[i] if mtp_masks is not None else None
+                    grad, _ = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD + k * LABEL_DRAW_ADD,
+                                           valid_mask=row_vm)
                     logits.backward(grad)
                     del h, x, logits, grad
                 fb_cap._detach()
@@ -1502,7 +1596,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         src.close()
         del m, cap, W, src, g0
         free()
-        denom = N * (S - 1 if is_mtp else S)
+        if valid_mask is not None:
+            denom = max(1, int((valid_mask[:, :-1] & valid_mask[:, 1:]).sum().item()) if (is_mtp and S > 1) else int(valid_mask.sum().item()))
+        else:
+            denom = N * (S - 1 if is_mtp else S)
         ce_upd = ({ce_key: ce / denom, draws_key: st[draws_key][:k] + [ce / denom]} if last_chunk() else
                   {acc_key: st[acc_key][:k] + [ce] + st[acc_key][k + 1:]})
         done_step(kind, ts, **_next_hout_step(
@@ -1521,7 +1618,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         raise HoutError("deterministic statistics need CUBLAS_WORKSPACE_CONFIG=:4096:8 in the environment before CUDA "
                         "starts (the CLI sets it; a caller that starts CUDA itself must set it first)")
     det = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
-    torch.use_deterministic_algorithms(True)
+    torch.use_deterministic_algorithms(True, warn_only=bool(getattr(torch.version, "hip", None)))
     prec = _Ieee()
     reads = _LayerReads(arch)
     try:
@@ -1565,6 +1662,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 man["position_weights"] = sig["position_weights"]
             if kl_scale is not None:
                 man["kl_mask_sha256"] = sig["kl_mask_sha256"]
+            if valid_mask is not None:
+                man["valid_mask_sha256"] = sig["valid_mask_sha256"]
             if wm_sha is not None:
                 man["width_map_sha256"] = wm_sha
             if arith:
@@ -1678,6 +1777,8 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--stop-file", default=None, help="with --follow: stop cleanly when this file exists")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="experts per GPU transfer chunk")
+    p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"],
+                   help="how offloaded routed experts are held in host RAM: auto (default — mmap on POSIX when supported) | mmap | copy")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
     a = p.parse_args(argv)
@@ -1705,6 +1806,9 @@ def _main_impl(argv=None) -> int:
             a.sampletext_root = None
     ids, text = text_rows(a.text, a.text_legacy, a.model, a.rows, a.sampletext_root, a.row_len)
     kl_mask, kl_src = (_load_or_infer_kl_mask(a.text, ids, model_dir=a.model) if a.kl_mask == "auto" else (None, "off"))
+    valid_mask = load_valid_mask(a.text, ids, text) if a.text is not None else None
+    if valid_mask is not None and bool(valid_mask.all().item()):
+        valid_mask = None
 
     max_min = None if (a.max_minutes is None or a.max_minutes <= 0) else a.max_minutes
     if a.merge and a.follow:
@@ -1712,7 +1816,7 @@ def _main_impl(argv=None) -> int:
         try:
             merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels,
                          works=a.block_work, consume=consume, poll_sec=a.poll_sec, budget_min=max_min,
-                         stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask)
+                         stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask, valid_mask=valid_mask)
         except Budget as e:
             log(str(e))
             return 3
@@ -1721,7 +1825,7 @@ def _main_impl(argv=None) -> int:
         p.error("--follow / --consume / --block-work need --merge")
     if a.merge:
         merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels, procs=a.merge_procs,
-              kl_mask=kl_mask)
+              kl_mask=kl_mask, valid_mask=valid_mask)
         return 0
     row0 = 0
     if a.block and a.row_range:
@@ -1744,21 +1848,28 @@ def _main_impl(argv=None) -> int:
                 raise HoutError(f"--row-range {a.row_range}: must satisfy 0 <= r0 < r1 <= {ids.shape[0]} rows")
         ids = ids[row0:r1].contiguous()
         kl_mask = kl_mask[row0:r1].contiguous() if kl_mask is not None else None
+        valid_mask = valid_mask[row0:r1].contiguous() if valid_mask is not None else None
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
     arch = load_arch(a.model, a.device, settings=a.model_settings,
-                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk)
+                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
+                     expert_source=a.expert_source)
     arch.offload_log = log
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"
-        f"{f', kl_mask={kl_src}' if kl_mask is not None else ''} -> {a.out}")
+        f"{f', kl_mask={kl_src}' if kl_mask is not None else ''}"
+        f"{f', valid_mask={100.0 * float(valid_mask.float().mean().item()):.1f}%' if valid_mask is not None else ''} -> {a.out}")
     budget = None if max_min is None else max_min - (_clock() - t0) / 60.0
+    from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
+
+    reap_stale_fitq_shm()
     try:
         chunk, cdir = chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
         seg = segment_plan(a, arch, chunk, int(ids.shape[0]), log)
-        build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0, labels=a.hout_labels,
-              row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
-              segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work, kl_mask=kl_mask,
-              width_map=a.width_map)
+        with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
+            build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0, labels=a.hout_labels,
+                  row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
+                  segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work, kl_mask=kl_mask,
+                  width_map=a.width_map, valid_mask=valid_mask)
     except Budget as e:
         log(str(e))
         return 3
@@ -1766,4 +1877,6 @@ def _main_impl(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from fitq.convert.runtime.stage_exit import run_stage_main
+
+    run_stage_main(main)   # ensure a failed stage exits even if a worker thread is blocked

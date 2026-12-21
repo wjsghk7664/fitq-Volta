@@ -3,6 +3,7 @@
 """Canonical domain and sub-domain schema for FITQ evaluation and text ingestion."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -263,13 +264,14 @@ def stratified_row_indices(
     *,
     is_unbroken: list[bool] | None = None,
     sub_domains: list[str | None] | None = None,
-    kl_mask_ok: list[bool] | None = None,
+    kl_mask_ok: list[bool] | list[int] | None = None,
 ) -> list[int]:
     """Select up to ``max_rows`` row indices balanced round-robin across all domains (and sub-domains).
 
     Within each domain (or sub-domain when ``sub_domains`` has >= 2 distinct groups), prioritizes rows with
-    sufficient valid KL-mask tokens (``kl_mask_ok``) and unbroken single-document rows (``is_unbroken``)
-    ahead of fallback rows while preserving deterministic prefix-consistency across any ``max_rows``.
+    sufficient valid KL-mask tokens (``kl_mask_ok`` — bool or integer tier where lower sorts first) and
+    unbroken single-document rows (``is_unbroken``) ahead of fallback rows while preserving deterministic
+    prefix-consistency across any ``max_rows``.
     """
     n = len(domains)
     if n == 0 or int(max_rows) <= 0:
@@ -279,13 +281,17 @@ def stratified_row_indices(
     has_kl = kl_mask_ok is not None and len(kl_mask_ok) >= n
     has_sd = sub_domains is not None and len(sub_domains) >= n
 
+    def _kl_rank(i: int) -> int:
+        v = kl_mask_ok[i]  # type: ignore[index]
+        return (0 if v else 1) if isinstance(v, bool) else int(v)
+
     def _order_group(idxs: list[int]) -> list[int]:
         if not has_kl and not has_unb:
             return idxs
         return sorted(
             idxs,
             key=lambda i: (
-                (0 if kl_mask_ok[i] else 1) if has_kl else 0,
+                _kl_rank(i) if has_kl else 0,
                 (0 if is_unbroken[i] else 1) if has_unb else 0,
             ),
         )
@@ -416,3 +422,160 @@ def compile_think_patterns(st: Any = None) -> tuple[re.Pattern[str], re.Pattern[
         re.compile(f"(?:{closed_alt})", re.DOTALL),
         re.compile(f"(?:{open_alt}).*$", re.DOTALL),
     )
+
+
+def _read_model_cfg_dict(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> dict[str, Any] | None:
+    if model_dir_or_cfg is None:
+        return None
+    if isinstance(model_dir_or_cfg, dict):
+        return model_dir_or_cfg
+    p = Path(model_dir_or_cfg)
+    cfg_path = p / "config.json" if p.is_dir() else p
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def detect_sparse_attention_threshold(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> int | None:
+    """Return sparse-indexer activation threshold ``S_sparse = budget + compress_ratio - 1`` from generic config keys."""
+    cfg = _read_model_cfg_dict(model_dir_or_cfg)
+    if cfg is None:
+        return None
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    layer_types = tc.get("layer_types") or cfg.get("layer_types") or ()
+    has_indexed_lt = any(
+        any(tok in str(lt).lower() for tok in ("indexed_attention", "sparse_attention"))
+        for lt in layer_types
+    )
+    has_indexer_key = any(
+        (tc.get(k) is not None or cfg.get(k) is not None)
+        for k in ("indexer_budget", "indexer_compress_ratio", "indexer_n_heads")
+    )
+    budget = tc.get("indexer_budget", tc.get("token_budget", cfg.get("indexer_budget", cfg.get("token_budget"))))
+    cr = tc.get("indexer_compress_ratio", tc.get("compress_ratio", cfg.get("indexer_compress_ratio", cfg.get("compress_ratio"))))
+    if budget is None or (not has_indexed_lt and not has_indexer_key):
+        return None
+    try:
+        b_i = int(budget)
+        cr_i = max(1, int(cr) if cr is not None else 1)
+    except (TypeError, ValueError):
+        return None
+    return (b_i + cr_i - 1) if b_i > 0 else None
+
+
+def recommended_seq_len(model_dir_or_cfg: Path | str | dict[str, Any] | None, *, default: int = 2048) -> int:
+    """Return recommended calibration ``seq_len`` (strictly above ``S_sparse`` for sparse-indexer models)."""
+    s_sparse = detect_sparse_attention_threshold(model_dir_or_cfg)
+    if s_sparse is None or default > s_sparse:
+        return int(default)
+    cand = int(default)
+    while cand <= s_sparse:
+        cand *= 2
+    return max(cand, s_sparse + 1)
+
+
+def resolve_sensitivity_max_tokens(
+    max_tokens: int | str | None,
+    model_dir: Path | str | None = None,
+    *,
+    available_seq_len: int | None = None,
+    default: int = 1024,
+    error_cls: type[Exception] = ValueError,
+) -> int:
+    """Resolve ``--max-tokens`` (``auto`` or explicit int) with generic sparse-attention guard."""
+    if max_tokens is None or (isinstance(max_tokens, str) and max_tokens.strip().lower() == "auto"):
+        s_sparse = detect_sparse_attention_threshold(model_dir)
+        if s_sparse is not None:
+            want = max(int(default), ((s_sparse + 256) // 256 + 1) * 256)
+            if available_seq_len is not None and available_seq_len >= 2:
+                return max(2, min(want, int(available_seq_len)))
+            return want
+        return int(default)
+    if isinstance(max_tokens, bool):
+        raise error_cls(f"--max-tokens must be 'auto' or an integer >= 2, got {max_tokens!r}")
+    try:
+        val = int(max_tokens)
+    except (TypeError, ValueError) as exc:
+        raise error_cls(f"--max-tokens must be 'auto' or an integer >= 2, got {max_tokens!r}") from exc
+    if val < 2:
+        raise error_cls(f"--max-tokens must be >= 2, got {val}")
+    return val
+
+
+_CONV_SEAM_KEYS: tuple[str, ...] = ("linear_conv_kernel_dim", "conv_kernel_size", "d_conv", "ple_conv_kernel_size")
+
+
+def detect_ssm_or_linear_attention(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> tuple[bool, list[str]]:
+    """Detect recurrent SSM / linear-attention / conv1d layers from generic HF config keys."""
+    cfg = _read_model_cfg_dict(model_dir_or_cfg)
+    if cfg is None:
+        return False, []
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    reasons: list[str] = []
+    lts = tc.get("layer_types") or cfg.get("layer_types") or ()
+    if any(any(tok in str(lt).lower() for tok in ("linear_attention", "ssm", "recurrent")) for lt in lts):
+        reasons.append("layer_types:linear_attention/ssm")
+    for k in _CONV_SEAM_KEYS:
+        v = tc.get(k, cfg.get(k))
+        if isinstance(v, int) and not isinstance(v, bool) and v > 1:
+            reasons.append(f"{k}={v}")
+    return bool(reasons), reasons
+
+
+def detect_conv_seam_width(model_dir_or_cfg: Path | str | dict[str, Any] | None, *, default: int = 1) -> int:
+    """Return ``conv1d`` seam width ``k`` for recurrent/linear-attention models from generic config keys, else ``default`` (1)."""
+    is_ssm, _ = detect_ssm_or_linear_attention(model_dir_or_cfg)
+    if not is_ssm:
+        return max(1, int(default))
+    cfg = _read_model_cfg_dict(model_dir_or_cfg) or {}
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    ks = [
+        int(v)
+        for k in _CONV_SEAM_KEYS
+        if isinstance((v := tc.get(k, cfg.get(k))), int) and not isinstance(v, bool) and v > 1
+    ]
+    return max(ks) if ks else 4
+
+
+def normalize_doc_text(text: str) -> str:
+    """Normalize document text for duplicate/overlap detection by collapsing all whitespace."""
+    return " ".join(str(text).split())
+
+
+def doc_text_hash(text: str) -> str | None:
+    """Return a compact 16-hex-char SHA-256 digest of whitespace-normalized text (``None`` when empty)."""
+    norm = normalize_doc_text(text)
+    if not norm:
+        return None
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def structured_doc_hash(doc: Any) -> str | None:
+    """Return a compact 16-hex-char SHA-256 digest for a ``StructuredDoc`` or raw text/chat dict."""
+    msgs = getattr(doc, "messages", None)
+    if msgs is None and isinstance(doc, dict):
+        msgs = doc.get("messages")
+    if isinstance(msgs, list) and msgs:
+        parts: list[str] = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "")).strip().lower()
+            rc = str(m.get("reasoning_content", "") or "")
+            content = str(m.get("content", "") or "")
+            tc = m.get("tool_calls") or m.get("function_call")
+            tc_s = json.dumps(tc, sort_keys=True, separators=(",", ":")) if tc else ""
+            parts.append(f"{role}:{rc}\n{content}\n{tc_s}")
+        return doc_text_hash("\n".join(parts))
+    text = getattr(doc, "text", None)
+    if text is None and isinstance(doc, dict):
+        text = doc.get("text")
+    if isinstance(text, str):
+        return doc_text_hash(text)
+    return None
+
+

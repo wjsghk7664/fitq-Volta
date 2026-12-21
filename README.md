@@ -93,6 +93,8 @@ TORCH_CUDA_ARCH_LIST="7.0" python3 -m fitq.convert.runtime.build --arch sm_70
 
 ### Recommended V100 Conversion Presets
 
+> **Single-GPU vs Multi-Node TP Note (`v1.0.5+`):** Upstream `6d336d2` makes universal multi-node TP (`128-wide cut blocks`) the default. For single-GPU consumer/V100 serving (e.g. `AmpereXceed-Dense` / `VoltaXceed-Dense` / `BlackwellXceed-Dense`) where maximum `rot_in=512/4096` Hadamard quality is preferred, pass `--single-node`.
+
 ```bash
 # 1. Fast preset (recommended for >= 3.5-4.0 bpw: 1-sided H_in LDLQ + two-sided Hadamard + fused keep512)
 FITQ_SYRK=torch python3 -m fitq quantize   --model Qwen/Qwen3-8B --bpw 4.0   --quality fast --effort keep512 --calib-rows 64 --seq-len 1024   --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-8B-FITQ-4.0bpw
@@ -110,19 +112,30 @@ FITQ_SYRK=torch python3 -m fitq quantize   --model Qwen/Qwen3-30B-A3B --vram 24G
 | --- | --- | --- |
 | `FITQ_COMPUTE_DTYPE` | `auto` | `auto` selects `torch.float16` on Volta `sm_70` and upstream `torch.bfloat16` on `sm_80+`. Override with `fp16`, `fp32`, or `bf16`. |
 | `FITQ_SYRK` | *(auto)* | Set `FITQ_SYRK=torch` on V100 hosts without Triton/gcc so Gram matrices route directly to `compat.mm_f32` (`cublasGemmEx` FP16→FP32 at ~103 TFLOPS). |
+| `FITQ_DENSE_LEGACY_SHARDS` | `0` | Set to `1` to disable physics-based multi-GPU Dense LPT bin-packing and fall back to upstream per-leader sharding. |
 
 ---
 
-## Summary of Changes vs Upstream `Morrowmake/fitq` (`v1.0.2`)
+## Upstream Sync (`Morrowmake/fitq` `v1.0.3` – `v1.0.5+`, commit `6d336d2`)
 
-| Files | Change | Impact on `sm_80+` |
+`fitq-Volta` now merges **all 60 upstream commits** from `Morrowmake/fitq` (`v1.0.2` → `v1.0.5+` / `6d336d2`) while preserving 100% of Volta `sm_70` acceleration:
+
+- **16 GiB VRAM & Memory Hardening (ideal for Tesla V100-16GB)**: 16 GiB sensitivity/conversion VRAM guards, FP64 PSD fallback 3× VRAM spike elimination (`7ebb1fd`), live-VRAM Cholesky & `--max-host-ram`, batched FP64 Cholesky inverse across lockstep jobs (`cc33ee1`), `/dev/shm` lifecycle + stale-PID reaper (`c2a26e1`), and `mmap` expert offload (`--expert-source mmap`).
+- **Faster Fused Kernels + Multi-Backend**: Fused row-major `16×16` LDLQ scale/dequant/diff + 1-sync `status_acc` across all 7 codes (now unlocked on `sm_70` too!), optimized SyAv CUDA kernels + SM120/SM121 fused `t2`/`t3`, opt-in remote CUDA/MPS encoding (`remote_pmsplit.py`, updated to support `sm_70` Volta workers as well!), Apple Silicon Metal MPS backend, and AMD ROCm/HIP Wave32 backend.
+- **Calibration, Models & Tooling**: `--pack-mode single-doc` default, `conv1d` seam masking, multi-turn `fitq self-calib`, `Tencent Hy4-Flash` (`hy_v4_flash`) family, asymmetric per-card `--vram` & PP stage planner, `--table`, `--role-widths`, `--sim-tp`, `--dump-flips`, automatic calibration/eval overlap detection, and universal multi-node TP (`128-wide cut blocks`) default with `--single-node`.
+
+---
+
+## Summary of Changes vs Upstream `Morrowmake/fitq` (`v1.0.5+`, `6d336d2`)
+
+| Files | Change | Impact on `sm_80+` / ROCm / MPS |
 | --- | --- | --- |
-| `fitq/convert/enc/{pm_viterbi,pmfast32,syav_fused,pmsplit,pmsplit_q2_fused,pmsplit_sm12x}.cu` | `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)` `__shfl_xor_sync` polyfills for `__reduce_{add,min,max,or}_sync` | **None** (compiled out on `sm_80+`) |
-| `fitq/convert/runtime/build.py`, `fitq/convert/enc/pmvit.py`, `fitq/quantize.py` | Enable `(7, 0): "sm70"`, unlock `sm_70` fused kernel dispatch, add `prebuilt_complete()` preflight check so `nvcc` is optional when `.so` + `BUILT.json` exist | Backward-compatible |
+| `fitq/convert/enc/{pm_viterbi,pmfast32,syav_fused,pmsplit,pmsplit_q2_fused,pmsplit_sm12x}.cu` | `#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)` `__shfl_xor_sync` polyfills for `__reduce_{add,min,max,or}_sync` | **None** (compiled out on `sm_80+` & ROCm/HIP) |
+| `fitq/convert/runtime/build.py`, `fitq/convert/enc/{pmvit,remote_pmsplit}.py`, `fitq/quantize.py` | Enable `(7, 0): "sm70"`, unlock `sm_70` local & remote fused kernel dispatch, add `prebuilt_complete()` preflight check so `nvcc` is optional when `.so` + `BUILT.json` exist | Backward-compatible (ROCm/MPS untouched) |
 | `fitq/convert/runtime/compat.py` | Register Volta `(7, 0): 98304` opt-in SMEM for PyTorch `< 2.7`; add `default_compute_dtype()`, `cublasGemmEx` / `cublasGemmStridedBatchedEx` FP16→FP32 fallback for PyTorch `< 2.8`, and `call_causal_mask_fn()` for `transformers 4.x/5.x` | Unchanged on `sm_80+` (`default_compute_dtype` stays `bf16`) |
 | `fitq/convert/families/{registry,decoder,qwen35,glm5n,inkling2}.py`, `fitq/convert/runtime/clock.py` | Use `default_compute_dtype(device)`, portable mask helper, and `pci_domain_id` guard for PyTorch `< 2.7` | Unchanged on `sm_80+` |
 | `fitq/convert/{hout,ends,a8,driver}.py` | Native FP16 Tensor Core path on Volta `(7, 0)` (with `<= 60000` range guard & automatic per-layer FP32 overflow promotion) | Unchanged on `sm_80+` |
-| `fitq/convert/enc/pmsplit_sm12x.cu` | Spill-free Volta (`cc_major == 7`, 96 KiB SMEM) `NT=512, MIN_BLKS=2` dispatch for `K <= 512` / `K <= 1024` (+17% to +40%, 0-bit exact) | **None** (`cc_major == 7` guard) |
+| `fitq/convert/enc/pmsplit_sm12x.cu` | Spill-free Volta (`cc_major == 7`, 96 KiB SMEM) `NT=512, MIN_BLKS=2` dispatch for `K <= 512` / `K <= 1024` (+17% to +40%, 0-bit exact, plus fused `encode_tiles_ldlq`) | **None** (`cc_major == 7` guard) |
 | `fitq/convert/{layer,driver_workers,driver,runner}.py`, `fitq/convert/runtime/capshard.py` | Physics-based multi-GPU Dense LPT lockstep bin-packing (`FITQ_DENSE_LEGACY_SHARDS=1` opt-out), zero-copy Lead Bin 0 reservation (avoids multi-GB `down_proj` Hessian disk I/O), zero-PCIe CPU in-place `finalize_accum`, adaptive 20 ms worker polling, worker `comp_advance` layer cache reuse, and 16 GB VRAM `free_cuda_mem` GC-thrash guard | Improves multi-GPU dense balance on all GPUs; unchanged on 1-GPU & `>= 48 GB` VRAM GC threshold |
 
 ---
@@ -144,4 +157,4 @@ python3 -m fitq verify ./your-model-FITQ
 - **Software, Converter & CUDA Encoders (`fitq/`, `reader2/`, `check_spec.py`, Volta `sm_70` modifications):** [Apache License 2.0](LICENSE) — Original work `Copyright 2026 Morrowmake`; Volta fork modifications `Copyright 2026 wjsghk7664`.
 - **FITQ 1.0 Specification (`FORMAT.md`) & Test Vectors (`vectors/`):** [Creative Commons Attribution 4.0 International (CC-BY-4.0)](LICENSE-CC-BY-4.0) — `Copyright 2026 Morrowmake`.
 - **Bundled Calibration/Evaluation Text (`fitq/text/*.jsonl.gz`):** Third-party open datasets; see [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md).
-- **Attribution Notices:** See [`NOTICE`](NOTICE) and [`CITATION.cff`](CITATION.cff) (per Apache-2.0 §4(d)).
+- **Attribution & Upstream Contributors:** See [`NOTICE`](NOTICE), [`CHANGELOG.md`](CHANGELOG.md), [`CITATION.cff`](CITATION.cff), and [`UPSTREAM_README.md`](UPSTREAM_README.md) (per Apache-2.0 §4(d)).

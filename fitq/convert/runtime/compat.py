@@ -43,6 +43,9 @@ def max_smem_optin(dev=None) -> int:
     """
     d = torch.cuda.current_device() if dev is None else dev
     props = torch.cuda.get_device_properties(d)
+    if getattr(torch.version, "hip", None):
+        base = getattr(props, "shared_memory_per_block", None)
+        return int(base) if base is not None and int(base) > 0 else 65536
     optin = getattr(props, "shared_memory_per_block_optin", None)
     if optin is not None and int(optin) > 0:
         return int(optin)
@@ -119,6 +122,8 @@ def save_fp32_state() -> dict[str, object]:
 def set_tf32_fp32() -> dict[str, object]:
     """Enable TF32 for FP32 GEMMs/convs using the active PyTorch API; return saved state for restore."""
     saved = save_fp32_state()
+    if getattr(torch.version, "hip", None):
+        return saved
     if saved["_api"] == "fp32_precision":
         for _, m in _fp32_mods():
             m.fp32_precision = "tf32"
@@ -446,3 +451,59 @@ def bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             if fast is not None:
                 return fast
     return torch.bmm(a.float(), b.float())
+
+
+def _amdgpu_card_free(d, hip_total: int | None = None) -> int | None:
+    """Free VRAM of the whole card from the amdgpu driver (sysfs), on ROCm; None elsewhere or when unreadable.
+
+    On ROCm (e.g. ROCm 7.2 / gfx1101), hipMemGetInfo counts only this process's allocations and ignores
+    VRAM held by other processes (such as a desktop compositor). The driver's mem_info_vram_used counts
+    every process on the card."""
+    if getattr(torch.version, "hip", None) is None:
+        return None
+    try:
+        pr = torch.cuda.get_device_properties(d)
+        base = f"/sys/bus/pci/devices/{int(pr.pci_domain_id):04x}:{int(pr.pci_bus_id):02x}:{int(pr.pci_device_id):02x}.0"
+        with open(base + "/mem_info_vram_total") as f:
+            tot = int(f.read())
+        if hip_total is not None and tot < int(hip_total * 0.9):
+            return None
+        with open(base + "/mem_info_vram_used") as f:
+            used = int(f.read())
+        return max(0, tot - used)
+    except (AttributeError, OSError, ValueError, RuntimeError):
+        return None
+
+
+def mem_get_info(dev=None) -> tuple[int, int]:
+    """torch.cuda.mem_get_info, but honouring a per-process memory-fraction cap.
+
+    mem_get_info reports the whole card. When a caller sets torch.cuda.set_per_process_memory_fraction(f)
+    (e.g. 0.85 on a desktop-driving GPU so an oversized stage OOMs cleanly instead of starving the display),
+    PyTorch refuses to allocate past f * total, so every VRAM-sized choice (hout --segment auto, row chunks,
+    encoder batches) must see that limit: total = f * total, free = min(card free, f * total - memory PyTorch
+    already reserved). With no cap (f = 1.0) this returns what torch.cuda.mem_get_info returns, except that
+    on ROCm free is also capped by the card's free VRAM as the amdgpu driver counts it (other processes
+    included; see _amdgpu_card_free).
+    """
+    if dev is None:
+        d = torch.device("cuda", torch.cuda.current_device())
+    elif isinstance(dev, int):
+        d = torch.device("cuda", dev)
+    else:
+        d = torch.device(dev)
+        if d.type == "cuda" and d.index is None:
+            d = torch.device("cuda", torch.cuda.current_device())
+    free, total = torch.cuda.mem_get_info(d)
+    card_free = _amdgpu_card_free(d, hip_total=total)
+    if card_free is not None:
+        free = min(free, card_free)
+    try:
+        frac = float(torch.cuda.get_per_process_memory_fraction(d))
+    except (AttributeError, RuntimeError, TypeError):
+        frac = 1.0
+    if not (0.0 < frac < 1.0):
+        return int(free), int(total)
+    cap = int(total * frac)
+    return int(max(0, min(free, cap - torch.cuda.memory_reserved(d)))), cap
+

@@ -406,7 +406,10 @@ class CaptureShardCoordinator:
             return None
         return f
 
-    def _take_shard_slice(self, d: Path, k: int, done_fn: Callable[[Path, int], Path], run: Callable[[int], None]) -> bool:
+    def _take_shard_slice(self, d: Path, k: int, done_fn: Callable[[Path, int], Path], run: Callable[[int], None],
+                          plan: dict | None = None) -> bool:
+        if not d.is_dir() or (plan is not None and capshard.read_plan(d) != plan):
+            return False
         open_ = [j for j in range(k) if is_claimable(d / f"s{j:03d}.claim", done_fn(d, j))]
         if not open_:
             return False
@@ -415,7 +418,10 @@ class CaptureShardCoordinator:
             return False
         with lk:
             for j in open_:
-                if claim_file(d / f"s{j:03d}.claim") and not done_fn(d, j).exists():
+                if not d.is_dir() or (plan is not None and capshard.read_plan(d) != plan):
+                    return False
+                if (claim_file(d / f"s{j:03d}.claim") and not done_fn(d, j).exists()
+                        and (plan is None or capshard.read_plan(d) == plan)):
                     self.worker_active()
                     run(j)
                     return True
@@ -465,12 +471,17 @@ class CaptureShardCoordinator:
                         cit = iter(csrc) if csrc is not None else None
                         for i in range(r0, r1, bs):
                             rows = slice(i, min(r1, i + bs))
+                            vm_b = st_s.valid_mask[rows] if getattr(st_s, "valid_mask", None) is not None else None
                             x, hx = (next(it)[2:] if it is not None else (self.arch.embed(st_s.ids[rows]), None))
                             if hooks is not None:
+                                hooks.valid_mask = vm_b
                                 hooks.reset_call()
+                            if recd is not None:
+                                recd.valid_mask = vm_b
                             clog.before()
                             tap = utap.get("t")
                             if up_this and tap is not None:
+                                tap.valid_mask = vm_b
                                 tap.first()
                             y = self.arch.run_layer(layer, l, x, st_s.ids[rows], **app_kw_s)
                             if up_this:
@@ -482,8 +493,10 @@ class CaptureShardCoordinator:
                                 try:
                                     if tap is None:
                                         tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader))
+                                        tap.valid_mask = vm_b
                                         tap.pair(fwd, self.arch.embed(st_s.ids[rows]) if l == 0 else hx.to(self.dev), xt)
                                     else:
+                                        tap.valid_mask = vm_b
                                         tap.second(fwd, xt)
                                 finally:
                                     hooks.on = True
@@ -523,8 +536,16 @@ class CaptureShardCoordinator:
                 shutil.rmtree(sp, ignore_errors=True)
             self.log(f"{who}: L{l:03d} capture slice {j}: the plan epoch changed during reduction, dropped")
             return
-        capshard.save_partial(d, j, capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who,
-                                                     host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1)))
+        try:
+            capshard.save_partial(d, j, capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who,
+                                                         host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1)))
+        except FileNotFoundError:
+            if capshard.read_plan(d) != plan:
+                if sp is not None:
+                    shutil.rmtree(sp, ignore_errors=True)
+                self.log(f"{who}: L{l:03d} capture slice {j}: the plan directory was removed during save, dropped")
+                return
+            raise
         self.log(f"{who}: L{l:03d} capture slice {j}/{plan['k']}: base rows {plan['base'][j]}, pool rows "
                  f"{plan['pool'][j]} ({len(clog.ntok['pool'])} of {clog.batches['pool']} pool calls recorded) in "
                  f"{time.time() - t0:.0f}s")
@@ -563,7 +584,7 @@ class CaptureShardCoordinator:
                     break
                 try:
                     if self._take_shard_slice(d, plan["k"], capshard.part_path,
-                                              lambda j: self.capture_slice(l, layer, ex, plan, j, "lead")):
+                                              lambda j: self.capture_slice(l, layer, ex, plan, j, "lead"), plan=plan):
                         continue
                 except capshard.AccumCorruptError as e:
                     corrupt_err = str(e)
@@ -649,8 +670,13 @@ class CaptureShardCoordinator:
             self.emb_q.clear()
         if capshard.read_plan(cd) != cplan:
             return
-        capshard.save_comp_done(cd, j, {"by": who, "host": platform.node(), "pid": os.getpid(),
-                                        "slice": j, "sec": round(time.time() - t0, 1)})
+        try:
+            capshard.save_comp_done(cd, j, {"by": who, "host": platform.node(), "pid": os.getpid(),
+                                            "slice": j, "sec": round(time.time() - t0, 1)})
+        except FileNotFoundError:
+            if capshard.read_plan(cd) != cplan:
+                return
+            raise
         self.log(f"{who}: L{l:03d} comp_advance slice {j}/{cplan['k']}: rows {[r0, r1]} in {time.time() - t0:.1f}s")
 
     def sharded_comp_advance(self, l: int, layer, par: int) -> None:
@@ -661,7 +687,7 @@ class CaptureShardCoordinator:
         capshard.open_plan(cd, cplan)
         while not all(capshard.comp_done_path(cd, j).exists() for j in range(cplan["k"])):
             if self._take_shard_slice(cd, cplan["k"], capshard.comp_done_path,
-                                      lambda j: self.comp_advance_slice(l, layer, cplan, j, "lead")):
+                                      lambda j: self.comp_advance_slice(l, layer, cplan, j, "lead"), plan=cplan):
                 continue
             if self.a.budget_min and (time.time() - self.t0) / 60 > self.a.budget_min:
                 self.log("budget: stopping while waiting for comp_advance slices (rerun to resume)")
@@ -694,7 +720,7 @@ class CaptureShardCoordinator:
                             self.apply_layer_dense_records(l, lyr)
                     with clock.phase("capture"):
                         self.comp_advance_slice(l, lyr, plan, j, who)
-                got = self._take_shard_slice(d, plan["k"], capshard.comp_done_path, run_c)
+                got = self._take_shard_slice(d, plan["k"], capshard.comp_done_path, run_c, plan=plan)
             elif fmt == capshard.FORMAT:
                 def run_s(j):
                     lyr = get_worker_layer(l) if self.a.worker else self.arch.build_layer(l)
@@ -702,7 +728,7 @@ class CaptureShardCoordinator:
                         box["layer"] = lyr
                     with clock.phase("capture"):
                         self.capture_slice(l, lyr, self.arch.experts(lyr), plan, j, who)
-                got = self._take_shard_slice(d, plan["k"], capshard.part_path, run_s)
+                got = self._take_shard_slice(d, plan["k"], capshard.part_path, run_s, plan=plan)
             else:
                 continue
             if box:
@@ -764,7 +790,13 @@ class WorkerCoordinator:
             hres = load_dense_task(self.capd / f"{name}.dense.pt")
             if hres is not None:
                 t = time.time()
-                blk = self.get_layer(l) if self.a.worker else self.arch.build_layer(l)
+                build_dense = getattr(self.arch, "build_dense_rounding_layer", None)
+                use_dense_only = build_dense is not None and not self.ctx.up_on
+                if use_dense_only:
+                    self.clear_layer()
+                    blk = build_dense(l)
+                else:
+                    blk = self.get_layer(l) if self.a.worker else self.arch.build_layer(l)
                 try:
                     hl = self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None}
                 except InputError:
@@ -774,6 +806,8 @@ class WorkerCoordinator:
                 with self.clock.phase("rounding"):
                     store.before()
                     dp = self.dense_part_fn(blk, l, hres, hl["dense"], dataclasses.replace(self.ctx, signs_done=set()))
+                if use_dense_only:
+                    blk = None
                 task = dict(by=who, host=platform.node(), pid=os.getpid(), sec=round(time.time() - t, 1))
                 atomic_write_json(store.dir / "dense.task.json", task)
                 store.save("dense", dp)
@@ -827,10 +861,19 @@ class WorkerCoordinator:
                     else:
                         raise
             if calls is not None:
+                prior_etap = prior_etap_apps = None
+                if l >= 0 and (self.capd / f"{name}.etap.json").is_file():
+                    em = json.loads((self.capd / f"{name}.etap.json").read_text())
+                    if em.get("sig") != self.sig:
+                        raise RuntimeError(f"{name}.etap.json: signature mismatch")
+                    prior_etap = Path(em["etap_dir"])
+                    prior_etap_apps = list(em["apps"])
                 self.log(f"{who}: {name}, {len(open_)} open expert chunks")
                 with self.clock.phase("rounding"):
                     round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
-                                  chunks=store, shared_down_hout=shared_dn_hout)
+                                  chunks=store, shared_down_hout=shared_dn_hout,
+                                  prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
+                                  prior_etap_apps=prior_etap_apps)
                 del exb, calls, shared_dn_hout
                 did = True
         if blk is not None and not (self.a.worker and l >= 0 and blk is self._cache["layer"]):

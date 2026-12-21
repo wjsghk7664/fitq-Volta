@@ -16,12 +16,15 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import gc
 import inspect
+import math
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -97,6 +100,47 @@ def _proc_self_cgroup_headrooms(
     return out
 
 
+_BYTE_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
+_BYTE_SIZE_UNITS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1 << 10,
+    "kb": 1 << 10,
+    "kib": 1 << 10,
+    "m": 1 << 20,
+    "mb": 1 << 20,
+    "mib": 1 << 20,
+    "g": 1 << 30,
+    "gb": 1 << 30,
+    "gib": 1 << 30,
+    "t": 1 << 40,
+    "tb": 1 << 40,
+    "tib": 1 << 40,
+}
+
+
+def parse_byte_size(spec: str | int) -> int:
+    """Parse a positive byte size string (e.g. ``'64G'``, ``'48.5GiB'``, ``'512M'``, or integer bytes)."""
+    if isinstance(spec, bool):
+        raise ValueError(f"invalid byte size {spec!r}: expected positive size like '64G'")
+    if isinstance(spec, int):
+        if spec <= 0:
+            raise ValueError(f"byte size must be > 0, got {spec}")
+        return int(spec)
+    raw = str(spec).strip()
+    m = _BYTE_SIZE_RE.match(raw)
+    if not m:
+        raise ValueError(f"invalid byte size {spec!r}: expected positive number with optional B/K/M/G/T suffix (e.g. '64G')")
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if not math.isfinite(val) or val <= 0.0 or unit not in _BYTE_SIZE_UNITS:
+        raise ValueError(f"invalid byte size {spec!r}: unsupported unit or non-positive value")
+    out = int(val * _BYTE_SIZE_UNITS[unit])
+    if out <= 0:
+        raise ValueError(f"byte size must be > 0, got {spec!r}")
+    return out
+
+
 def available_host_ram_bytes(
     *, meminfo_path: Path | None = None, cgroup_v2_max: Path | None = None,
     cgroup_v2_cur: Path | None = None, cgroup_v1_lim: Path | None = None,
@@ -104,8 +148,9 @@ def available_host_ram_bytes(
     cgroup_v2_root: Path | None = None, cgroup_v1_mem_root: Path | None = None,
     fallback: int | None = 8 * (1 << 30),
     use_sysconf_fallback: bool = False,
+    max_host_ram_bytes: int | None = None,
 ) -> int | None:
-    """Return conservative available host RAM in bytes (min of /proc/meminfo MemAvailable and cgroup v2/v1 headroom)."""
+    """Return conservative available host RAM in bytes (min of /proc/meminfo, cgroup headroom, and optional user cap)."""
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
     candidates: list[int] = []
     try:
@@ -140,7 +185,76 @@ def available_host_ram_bytes(
                 candidates.append(avail)
         except (AttributeError, OSError, ValueError):
             pass
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        candidates.append(int(max_host_ram_bytes))
+    raw_env_max = os.environ.get("FITQ_MAX_HOST_RAM_BYTES")
+    if raw_env_max is not None and raw_env_max.strip() != "":
+        try:
+            env_cap = parse_byte_size(raw_env_max.strip())
+            if env_cap > 0:
+                candidates.append(env_cap)
+        except ValueError:
+            pass
     return min(candidates) if candidates else fallback
+
+
+def resolve_sens_stream_ram_cap_bytes(
+    avail_host_ram: int,
+    eff_ram_shards: int,
+    *,
+    extra_per_shard_bytes: int,
+    shm_cache_bytes: int,
+    default_cap_fn,
+    raw_env_cap: str | None = None,
+    max_host_ram_bytes: int | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> int:
+    """Resolve per-shard sensitivity stream RAM cap honoring ``FITQ_SENS_STREAM_RAM_CAP_BYTES`` and ``--max-host-ram``."""
+    eff_avail = int(avail_host_ram)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        eff_avail = min(eff_avail, int(max_host_ram_bytes)) if eff_avail > 0 else int(max_host_ram_bytes)
+    if raw_env_cap is not None and raw_env_cap.strip() != "":
+        try:
+            env_cap = max(0, int(raw_env_cap.strip()))
+        except ValueError as e:
+            raise error_cls(
+                f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes"
+            ) from e
+        if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+            per_shard_max = max(0, int(max_host_ram_bytes) // max(1, int(eff_ram_shards)))
+            return min(env_cap, per_shard_max)
+        return env_cap
+    return int(default_cap_fn(
+        eff_avail, eff_ram_shards, extra_per_shard_bytes=extra_per_shard_bytes, shm_cache_bytes=shm_cache_bytes,
+    ))
+
+
+def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | None, int | None, int | None]:
+    """Return ``(used_bytes, total_bytes, avail_bytes)`` for host RAM (respecting cgroup caps)."""
+    avail = available_host_ram_bytes(meminfo_path=meminfo_path, fallback=None, use_sysconf_fallback=True)
+    total: int | None = None
+    mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
+    try:
+        if mi_p.is_file():
+            for ln in mi_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("MemTotal:"):
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        total = int(parts[1]) * 1024
+                    break
+    except OSError:
+        pass
+    if total is None:
+        try:
+            t_sc = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+            if t_sc > 0:
+                total = t_sc
+        except (AttributeError, OSError, ValueError):
+            pass
+    if total is not None and avail is not None:
+        avail = min(avail, total)
+        return max(0, total - avail), total, avail
+    return None, total, avail
 
 
 def free_vram_bytes(dev: torch.device | None) -> int:
@@ -148,7 +262,7 @@ def free_vram_bytes(dev: torch.device | None) -> int:
     if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
         return 0
     try:
-        free_b, _ = torch.cuda.mem_get_info(dev)
+        free_b, _ = _cap_mem_get_info(dev)
         return int(free_b)
     except Exception:
         return 0
@@ -159,7 +273,7 @@ def looped_vram_reserve_gib(dev: torch.device) -> float:
     if dev.type != "cuda" or not torch.cuda.is_available():
         return 18.0
     try:
-        _free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        _free_vram, total_vram = _cap_mem_get_info(dev)
         total_gib = float(total_vram) / float(1 << 30)
     except Exception:
         return 24.0
@@ -173,7 +287,7 @@ def proportional_vram_reserve_gib(dev: torch.device | None, max_gib: float = 8.0
     if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
         return float(max_gib)
     try:
-        _free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        _free_vram, total_vram = _cap_mem_get_info(dev)
         total_gib = float(total_vram) / float(1 << 30)
     except Exception:
         return float(max_gib)
@@ -187,13 +301,45 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     if dev.type != "cuda" or not torch.cuda.is_available():
         return 0
     try:
-        free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        free_vram, total_vram = _cap_mem_get_info(dev)
         cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
     except Exception:
         return 0
     eff_reserve = max(reserve_gib, 10.0) if int(total_vram) >= (32 << 30) else reserve_gib
     avail = int(free_vram) + cached_free
     return max(0, avail - int(eff_reserve * (1 << 30)))
+
+
+def wide_fp64_to_host(
+    dev: torch.device | str | None,
+    width: int,
+    *,
+    fp64_matrices: int = 2,
+    min_width: int = 8192,
+) -> bool:
+    """Return True when wide (>= ``min_width``) FP64 buffers should live in host RAM instead of CUDA VRAM.
+
+    Triggers on tight GPUs (<= 20 GiB total VRAM) or whenever free+cached VRAM cannot hold the requested
+    FP64 matrices plus one FP32 working product and proportional headroom.
+    """
+    if dev is None or int(width) < int(min_width):
+        return False
+    dev_obj = torch.device(dev)
+    if dev_obj.type != "cuda" or not torch.cuda.is_available():
+        return False
+    try:
+        free_b, total_b = _cap_mem_get_info(dev_obj)
+        cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+    except Exception:
+        return False
+    if int(total_b) <= 0:
+        return False
+    if int(total_b) <= (20 << 30):
+        return True
+    w = int(width)
+    need_b = int(fp64_matrices) * w * w * 8 + w * w * 4
+    headroom_b = min(4 << 30, max(2 << 30, int(total_b * 0.15)))
+    return (int(free_b) + cached_free) < (need_b + headroom_b)
 
 
 def same_device(a: torch.device, b: torch.device) -> bool:
@@ -211,7 +357,10 @@ def free_cuda_mem(
     min_free_gib: float | None = None,
     collect_gc: bool = True,
 ) -> None:
-    """Release Python garbage and cached CUDA blocks (optionally only when free VRAM falls below ``min_free_gib``)."""
+    """Release Python cyclic garbage (always when ``collect_gc=True``) and cached CUDA blocks
+    (optionally only when free VRAM falls below ``min_free_gib``)."""
+    if collect_gc:
+        gc.collect()
     if min_free_gib is not None:
         if dev is None or dev.type != "cuda":
             return
@@ -219,18 +368,29 @@ def free_cuda_mem(
         eff_min_b = min(int(min_free_gib * (1 << 30)), int(total_b * 0.35))
         if free_vram_bytes(dev) >= eff_min_b:
             return
-    if collect_gc:
-        gc.collect()
     if torch.cuda.is_available() and (dev is None or dev.type == "cuda"):
         torch.cuda.empty_cache()
 
 
-def loop_cache_budget_bytes(*, env_disable: str = "FITQ_EVAL_NO_LOOP_CACHE") -> int:
-    """Host-RAM budget for caching repeated physical layers on looped architectures (max 32 GiB or 35% available)."""
+def loop_cache_budget_bytes(
+    *,
+    num_shards: int = 1,
+    env_disable: str = "FITQ_EVAL_NO_LOOP_CACHE",
+    max_total_gib: float = 12.0,
+) -> int:
+    """Per-worker host-RAM budget for caching repeated physical layers on looped architectures.
+
+    Divides the aggregate cap (``min(max_total_gib, 25% of available host RAM)``) across
+    ``num_shards`` concurrent workers so multi-GPU eval stays well below host/cgroup RAM ceilings.
+    """
     if env_disable and os.environ.get(env_disable, "").strip() == "1":
         return 0
     avail = available_host_ram_bytes(fallback=0, use_sysconf_fallback=True) or 0
-    return min(32 << 30, int(avail * 0.35)) if avail > 0 else 0
+    if avail <= 0:
+        return 0
+    cap_bytes = max(0, int(float(max_total_gib) * (1 << 30)))
+    total = min(cap_bytes, int(avail * 0.25))
+    return total // max(1, int(num_shards))
 
 
 def module_bytes(mod: nn.Module) -> int:
@@ -427,9 +587,18 @@ def run_app(arch, layer, phys_l: int, x: torch.Tensor, ids: torch.Tensor, app_id
     return arch.run_layer(layer, phys_l, x, ids)
 
 
-def ple_ctx(arch, layers: list[int], *ids: torch.Tensor):
-    """Return ``arch.ple_cache(layers, *ids)`` context manager when supported, else ``nullcontext()``."""
+def arch_has_ple_cache(arch) -> bool:
+    """Return True iff ``arch`` declares host-side PLE/Engram lookup tables via ``st.caps.has_ple``."""
+    return bool(getattr(getattr(getattr(arch, "st", None), "caps", None), "has_ple", False))
+
+
+def ple_ctx(arch, layers: list[int], *ids: torch.Tensor, max_bytes: int | None = None):
+    """Return ``arch.ple_cache(layers, *ids[, max_bytes=...])`` context manager when supported, else ``nullcontext()``."""
     if hasattr(arch, "ple_cache"):
+        if max_bytes is not None:
+            import inspect
+            if "max_bytes" in inspect.signature(arch.ple_cache).parameters:
+                return arch.ple_cache(layers, *ids, max_bytes=max_bytes)
         return arch.ple_cache(layers, *ids)
     return nullcontext()
 
@@ -620,6 +789,8 @@ class RoutingTap:
         layer_idx: int,
         domains: list[str],
         n_experts: int,
+        *,
+        valid_mask: torch.Tensor | None = None,
     ) -> None:
         top_idx = self.last_indices()
         if top_idx is None:
@@ -627,8 +798,20 @@ class RoutingTap:
         b_cur = len(domains)
         if b_cur <= 0:
             return
-        top_idx_b = top_idx.reshape(b_cur, -1)
         l_key = str(layer_idx)
+        if valid_mask is not None:
+            seq_m = int(valid_mask.shape[1])
+            top_idx_3d = top_idx.reshape(b_cur, seq_m, -1)
+            for j, dom in enumerate(domains):
+                cnts = route_counts.setdefault(dom, {}).setdefault(l_key, [0] * n_experts)
+                row_idx = top_idx_3d[j][valid_mask[j].to(dtype=torch.bool, device=top_idx_3d.device)].reshape(-1)
+                if row_idx.numel() == 0:
+                    continue
+                bc = torch.bincount(row_idx.long(), minlength=n_experts)[:n_experts].tolist()
+                for e_i, v_i in enumerate(bc):
+                    cnts[e_i] += int(v_i)
+            return
+        top_idx_b = top_idx.reshape(b_cur, -1)
         for j, dom in enumerate(domains):
             cnts = route_counts.setdefault(dom, {}).setdefault(l_key, [0] * n_experts)
             bc = torch.bincount(top_idx_b[j].long(), minlength=n_experts)[:n_experts].tolist()

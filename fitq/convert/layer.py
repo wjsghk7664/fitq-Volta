@@ -14,14 +14,17 @@ import time
 from dataclasses import dataclass, field
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.convert.runtime import prof
-from fitq.convert.capture import ExpertTap, cover_summary, expert_hessians, shrink_alpha
+from fitq.convert.expert_upload import expert_to_device
+from fitq.convert.capture import ExpertTap, cover_summary, expert_hessians, load_loop_etap_chunk, shrink_alpha
 from fitq.format.hadamard import Rotations, hadamard_matrix, rotate_hessian, rotate_weight, unrotate_weight
 from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
 from fitq.format.records import PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
 from fitq.convert.roles import OPTIONAL_ROLES, PACKED_ROLES, UnknownRole
 from fitq.convert.rounding import HessianError, is_oom_error, proxy_error, proxy_errors
+from fitq.convert.runner import wide_fp64_to_host
 from fitq.convert.runtime.streamio import calls_on
 from fitq.convert.twosided import Item, blockdiag, prepare_hout, prepare_hout_blocks, proxy2, proxy2_blocks, round_items
 
@@ -187,7 +190,7 @@ def _dense_vram_budget_bytes(dev) -> int | None:
     dev_obj = torch.device(dev)
     if dev_obj.type != "cuda":
         return None
-    free_b, _ = torch.cuda.mem_get_info(dev_obj)
+    free_b, _ = _cap_mem_get_info(dev_obj)
     cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
     return int(0.40 * (int(free_b) + cached_free))
 
@@ -258,6 +261,100 @@ def _pack_dense_batches(entries: list[dict], budget_bytes: int | None) -> list[l
     return batches
 
 
+def _validate_dense_linears(layer, pfx: str, hres: dict) -> list[str]:
+    names = list(hres["leader"])
+    lin_names = [n for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)]
+    never = [n for n in lin_names if n not in hres["leader"]]
+    if never:
+        raise StatsError(f"{pfx}: linear(s) {never} never ran during calibration (no input statistics)")
+    return names
+
+
+def _classify_dense_linear(
+    layer,
+    name: str,
+    l: int,
+    pfx: str,
+    rk: str,
+    hres: dict,
+    hout: dict | None,
+    ctx: LayerCtx,
+    n_tok: int,
+    ck,
+    log,
+    *,
+    log_floored: bool = True,
+) -> tuple[str | None, dict | None, dict | None]:
+    """Classify one dense linear identically for ``round_dense`` and ``plan_dense_tasks``.
+
+    Returns ``(unit, entry_or_None, pstat_or_None)``. ``entry`` is ``None`` when the linear is
+    skipped (non-quantized role) or kept ``exact`` (explicit/protected/all-zero). ``pstat`` is
+    populated for both protected-exact AND protected-floored linears so ``round_dense`` and
+    ``plan_dense_tasks`` never diverge on protection metadata.
+    """
+    role = role_of(name, ctx.settings, l)
+    if role not in PACKED_ROLES and role not in OPTIONAL_ROLES:
+        return None, None, None
+    unit = f"{pfx}{ck(name)}"   # the tensor's checkpoint name without '.weight' (records keep checkpoint names)
+    cur = ("plain8" if ctx.attn_plain8 and role in ("attn", "linear_attn", "shared")
+           else ctx.choice_of(role, unit))
+    c = cur
+    pstat: dict | None = None
+    if ctx.protect is not None and cur != "exact" and role not in OPTIONAL_ROLES:   # an optional role: the plan wins
+        w = layer.get_submodule(name).weight
+        share = min(1.0, hres["n"][hres["leader"][name]] / n_tok) if n_tok else 0.0
+        want, info = ctx.protect.decide(role, cur, share, w.numel() * w.element_size(), w.numel(),
+                                        mapped=unit in ctx.width_choice)   # the map's width wins
+        if info is not None:
+            if ctx.protect.mode == "off":
+                ctx.protect.would[unit] = dict(role=role, **info)
+                log(f"  would protect {unit}: {info['protect_from']} -> {info['protected']} "
+                    f"({info['protect_why']}, share {info['share']:.3f}, +{info['delta_bytes'] / 1e6:.2f} MB)")
+            else:
+                c = want
+                if unit in ctx.width_choice and (c == "exact" or log_floored):
+                    log(f"  protect overrides the width map: {unit} {info['protect_from']} -> "
+                        f"{info['protected']} ({info['protect_why']})")
+                pstat = dict(role=role, shape=list(w.shape), **info)
+    if c == "exact":
+        return unit, None, pstat
+    w_param = layer.get_submodule(name).weight.data
+    if float(w_param.abs().max()) == 0.0:
+        from fitq.convert.protect import label as protect_label
+        pstat = dict(
+            role=role,
+            shape=list(w_param.shape),
+            protected="exact",
+            protect_from=protect_label(c),
+            protect_why="all_zero",
+            delta_bytes=0,
+        )
+        log(f"  {unit}: all-zero weight matrix -> storing exact")
+        return unit, None, pstat
+    leader = hres["leader"][name]
+    n_in = int(hres["H"][leader].shape[0])
+    m_out = int(w_param.shape[0])
+    key = in_key(ctx, rk, name, leader)
+    plain = c if c in ("plain8", "plain6") else None
+    two = not plain and ctx.twosided and ctx.dense_twosided and local_name(name) not in ctx.onesided
+    if two and (hout is None or name not in hout):
+        raise StatsError(f"{pfx}: no output statistics for {name} (two-sided rounding needs them; no "
+                         f"one-sided fallback)")
+    return unit, {
+        "name": name,
+        "role": role,
+        "unit": unit,
+        "leader": leader,
+        "key": key,
+        "plain": plain,
+        "two": two,
+        "c": c,
+        "m": m_out,
+        "n": n_in,
+        "numel": int(w_param.numel()),
+    }, pstat
+
+
 @torch.no_grad()
 def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None, ctx: LayerCtx, log,
                 only: set | None = None):
@@ -266,11 +363,7 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
     (needed for every two-sided linear); only: these linears only (--upstream-stages input: one input group per call),
     None = all. Returns (records, stats, orig)."""
     dev = ctx.device
-    names = list(hres["leader"])
-    lin_names = [n for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)]
-    never = [n for n in lin_names if n not in hres["leader"]]
-    if never:
-        raise StatsError(f"{pfx}: linear(s) {never} never ran during calibration (no input statistics)")
+    names = _validate_dense_linears(layer, pfx, hres)
     pstats = {}
     n_tok = int(hres.get("n_tok") or max(hres.get("n", {}).values(), default=0))   # actual layer token count
     ck = ctx.settings.checkpoint_local if ctx.settings is not None else (lambda n: n)
@@ -278,66 +371,11 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
     for name in names:
         if only is not None and name not in only:
             continue
-        role = role_of(name, ctx.settings, l)
-        if role not in PACKED_ROLES and role not in OPTIONAL_ROLES:
-            continue   # exact tensors (shared-expert gate, routers, ...) are written from the checkpoint
-        unit = f"{pfx}{ck(name)}"   # the tensor's checkpoint name without '.weight' (records keep checkpoint names)
-        cur = ("plain8" if ctx.attn_plain8 and role in ("attn", "linear_attn", "shared")
-               else ctx.choice_of(role, unit))
-        c = cur
-        if ctx.protect is not None and cur != "exact" and role not in OPTIONAL_ROLES:   # an optional role: the plan wins
-            w = layer.get_submodule(name).weight
-            share = min(1.0, hres["n"][hres["leader"][name]] / n_tok) if n_tok else 0.0
-            want, info = ctx.protect.decide(role, cur, share, w.numel() * w.element_size(), w.numel(),
-                                            mapped=unit in ctx.width_choice)   # the map's width wins
-            if info is not None:
-                if ctx.protect.mode == "off":
-                    ctx.protect.would[unit] = dict(role=role, **info)
-                    log(f"  would protect {unit}: {info['protect_from']} -> {info['protected']} "
-                        f"({info['protect_why']}, share {info['share']:.3f}, +{info['delta_bytes'] / 1e6:.2f} MB)")
-                else:
-                    c = want
-                    if unit in ctx.width_choice:   # tiny only: a mapped width wins over the floor
-                        log(f"  protect overrides the width map: {unit} {info['protect_from']} -> "
-                            f"{info['protected']} ({info['protect_why']})")
-                    pstats[unit] = dict(role=role, shape=list(w.shape), **info)
-        if c == "exact":
-            continue   # --role-code ROLE=exact or protected: written from the checkpoint (convert.py records_out), no
-            #            sign vector is stored for it
-        w_param = layer.get_submodule(name).weight.data
-        if float(w_param.abs().max()) == 0.0:
-            from fitq.convert.protect import label as protect_label
-            pstats[unit] = dict(
-                role=role,
-                shape=list(w_param.shape),
-                protected="exact",
-                protect_from=protect_label(c),
-                protect_why="all_zero",
-                delta_bytes=0,
-            )
-            log(f"  {unit}: all-zero weight matrix -> storing exact")
-            continue
-        leader = hres["leader"][name]
-        n_in = int(hres["H"][leader].shape[0])
-        m_out = int(w_param.shape[0])
-        key = in_key(ctx, rk, name, leader)
-        plain = c if c in ("plain8", "plain6") else None
-        two = not plain and ctx.twosided and ctx.dense_twosided and local_name(name) not in ctx.onesided
-        if two and (hout is None or name not in hout):
-            raise StatsError(f"{pfx}: no output statistics for {name} (two-sided rounding needs them; no "
-                             f"one-sided fallback)")
-        order_entries.append({
-            "name": name,
-            "role": role,
-            "unit": unit,
-            "leader": leader,
-            "key": key,
-            "plain": plain,
-            "two": two,
-            "c": c,
-            "m": m_out,
-            "n": n_in,
-        })
+        unit, entry, pstat = _classify_dense_linear(layer, name, l, pfx, rk, hres, hout, ctx, n_tok, ck, log)
+        if unit is not None and pstat is not None:
+            pstats[unit] = pstat
+        if entry is not None:
+            order_entries.append(entry)
 
     batches = _pack_dense_batches(order_entries, _dense_vram_budget_bytes(dev))
     built_by_name: dict[str, tuple[str, object, object]] = {}
@@ -362,22 +400,33 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
             role, unit, leader, key, plain, two, c = (
                 e["role"], e["unit"], e["leader"], e["key"], e["plain"], e["two"], e["c"]
             )
-            if leader not in h_gpu:
-                h_gpu[leader] = hres["H"][leader].to(dev)
-            H = h_gpu[leader]
-            n_in = H.shape[0]
-            U = ctx.rots.get(key, n_in)
+            H_src = hres["H"][leader]
+            n_in = int(H_src.shape[0])
             up = ctx.up_on and leader in hres.get("up", {})
+            host_metric = up and is_cuda and wide_fp64_to_host(dev, n_in, fp64_matrices=4)
+            if host_metric:
+                H = H_src.cpu()
+            else:
+                if leader not in h_gpu:
+                    h_gpu[leader] = H_src.to(dev)
+                H = h_gpu[leader]
+            U = ctx.rots.get(key, n_in)
             if up and leader not in up_cache:
+                if host_metric:
+                    log(f"  {unit}: solving the {n_in}-wide upstream correction in host RAM")
                 up_cache[leader] = upstream_metric(H, hres["up"][leader], ctx.up_lambda, ctx.up_rho, ctx.damp,
                                                    ctx.up_ridge)
             if (leader, key) not in hq_cache:
-                hq_cache[(leader, key)] = rotate_hessian(up_cache[leader][0] if up else H, U)
+                metric = up_cache[leader][0].to(dev) if up else H
+                hq_cache[(leader, key)] = rotate_hessian(metric, U)
+                del metric
             Hq = hq_cache[(leader, key)]
             W = layer.get_submodule(name).weight.data.to(dev, torch.float32)
             V = ctx.rots.get(f"{rk}.out.{name}", W.shape[0])
             if up:   # the rounding target W F (original basis), rounded in the metric G
-                Wt = (W.double() @ up_cache[leader][1]).float()
+                correction = up_cache[leader][1]
+                Wt = (W.to(device=correction.device, dtype=torch.float64) @ correction).to(dev, torch.float32)
+                del correction
                 pstats.setdefault(unit, {})["upstream"] = dict(
                     up_cache[leader][2], corr=float((Wt - W).pow(2).sum() / W.pow(2).sum().clamp_min(1e-30)))
                 Wq = rotate_weight(Wt, U, V)
@@ -389,7 +438,10 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                 Ho = hout[name].to(dev)
                 Hoq = rotate_hessian(Ho, V)
                 del Ho
-                Hop = prepare_hout(Hoq, ctx.damp_out)
+                on_host = is_cuda and wide_fp64_to_host(dev, int(Hoq.shape[0]), fp64_matrices=3)
+                if on_host:
+                    log(f"  {unit}: preparing and factoring {Hoq.shape[0]} x {Hoq.shape[1]} output Hessian in host RAM")
+                Hop = prepare_hout(Hoq.cpu() if on_host else Hoq, ctx.damp_out)
                 if ctx.up_on and not slim_vram:
                     hoq_b[name] = Hoq
                 else:
@@ -517,11 +569,7 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
       - Tasks are ordered by descending total weight count (LPT) so workers claim the heaviest linears first.
     Returns `{"tasks": [...], "order": [...], "pstats_exact": {...}}`.
     """
-    names = list(hres["leader"])
-    lin_names = [n for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)]
-    never = [n for n in lin_names if n not in hres["leader"]]
-    if never:
-        raise StatsError(f"{pfx}: linear(s) {never} never ran during calibration (no input statistics)")
+    names = _validate_dense_linears(layer, pfx, hres)
     n_tok = int(hres.get("n_tok") or max(hres.get("n", {}).values(), default=0))
     ck = ctx.settings.checkpoint_local if ctx.settings is not None else (lambda n: n)
     order: list[str] = []
@@ -531,56 +579,22 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
     for name in names:
         if only is not None and name not in only:
             continue
-        role = role_of(name, ctx.settings, l)
-        if role not in PACKED_ROLES and role not in OPTIONAL_ROLES:
+        unit, entry, pstat = _classify_dense_linear(
+            layer, name, l, pfx, rk, hres, hout, ctx, n_tok, ck, log, log_floored=False,
+        )
+        if entry is None:
+            if unit is not None and pstat is not None:
+                pstats_exact[unit] = pstat
             continue
-        unit = f"{pfx}{ck(name)}"
-        cur = ("plain8" if ctx.attn_plain8 and role in ("attn", "linear_attn", "shared")
-               else ctx.choice_of(role, unit))
-        c = cur
-        if ctx.protect is not None and cur != "exact" and role not in OPTIONAL_ROLES:
-            w = layer.get_submodule(name).weight
-            share = min(1.0, hres["n"][hres["leader"][name]] / n_tok) if n_tok else 0.0
-            want, info = ctx.protect.decide(role, cur, share, w.numel() * w.element_size(), w.numel(),
-                                            mapped=unit in ctx.width_choice)
-            if info is not None:
-                if ctx.protect.mode == "off":
-                    ctx.protect.would[unit] = dict(role=role, **info)
-                    log(f"  would protect {unit}: {info['protect_from']} -> {info['protected']} "
-                        f"({info['protect_why']}, share {info['share']:.3f}, +{info['delta_bytes'] / 1e6:.2f} MB)")
-                else:
-                    c = want
-                    if c == "exact":
-                        if unit in ctx.width_choice:
-                            log(f"  protect overrides the width map: {unit} {info['protect_from']} -> "
-                                f"{info['protected']} ({info['protect_why']})")
-                        pstats_exact[unit] = dict(role=role, shape=list(w.shape), **info)
-        if c == "exact":
-            continue
-        w = layer.get_submodule(name).weight
-        if float(w.data.abs().max()) == 0.0:
-            from fitq.convert.protect import label as protect_label
-            pstats_exact[unit] = dict(
-                role=role,
-                shape=list(w.shape),
-                protected="exact",
-                protect_from=protect_label(c),
-                protect_why="all_zero",
-                delta_bytes=0,
-            )
-            log(f"  {unit}: all-zero weight matrix -> storing exact")
-            continue
-        numel = int(w.numel())
-        leader = hres["leader"][name]
-        key = in_key(ctx, rk, name, leader)
-        plain = c if c in ("plain8", "plain6") else None
-        two = not plain and ctx.twosided and ctx.dense_twosided and local_name(name) not in ctx.onesided
-        if two and (hout is None or name not in hout):
-            raise StatsError(f"{pfx}: no output statistics for {name} (two-sided rounding needs them; no "
-                             f"one-sided fallback)")
+        numel = int(entry["numel"])
+        leader = entry["leader"]
+        key = entry["key"]
+        plain = entry["plain"]
+        two = bool(entry["two"])
+        c = entry["c"]
         idx = len(order)
         order.append(name)
-        m_out, n_in = int(w.shape[0]), int(w.shape[1])
+        m_out, n_in = int(entry["m"]), int(entry["n"])
         h_bytes = n_in * n_in * 4
         # Physics-based wall-time cost: packing (numel * code_factor) + H_in Cholesky/step cost (n_in^3)
         # + two-sided H_out Cholesky/wavefront cost (m_out^3). Automatically balances down_proj vs gate/up/attn!
@@ -805,7 +819,7 @@ def asis_record(ex, kind: str, e: int, name: str, l: int, n, orig, got):
 
 
 def _cuda_avail_vram_bytes(dev_obj: torch.device) -> int:
-    free_b = int(torch.cuda.mem_get_info(dev_obj)[0])
+    free_b = int(_cap_mem_get_info(dev_obj)[0])
     cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
     return free_b + cached_free
 
@@ -992,7 +1006,8 @@ def shared_down_hout_from_dense(
 
 @torch.no_grad()
 def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: dict | None, ctx: LayerCtx, log,
-                  tap_chunk: int = 64, chunks=None, shared_down_hout: torch.Tensor | None = None):
+                  tap_chunk: int = 64, chunks=None, shared_down_hout: torch.Tensor | None = None,
+                  prior_etap=None, prior_etap_sig: str | None = None, prior_etap_apps: list[int] | None = None):
     """All routed experts of one block: Hessians from the recorded calls (chunks of experts), output statistics hx
     (hout 'experts' dict), every expert's stacked gate/up [2I, D] and down [D, I] through round_items. pfx = record
     prefix of the block ('model.language_model.layers.<l>.' / 'mtp.layers.0.'), rk = rotation key prefix ('L<l>' /
@@ -1097,6 +1112,17 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
         if any(v is None for v in saved.values()):
             _ps = prof.start("experts.tap")   # FITQ_CONV_PROF (off: None)
             tap = ExpertTap(ex, es_tap, cached_hall=cached_hall, device=dev, route_cache=route_cache)
+            if prior_etap is not None:
+                chunk_st, hall_st = load_loop_etap_chunk(
+                    prior_etap,
+                    c0,
+                    es_tap,
+                    need_hall=(cached_hall is None),
+                    sig=prior_etap_sig,
+                    expect_apps=prior_etap_apps,
+                )
+                tap.load_state(chunk_st, hall_state=hall_st)
+                del chunk_st, hall_st
             # the calls loaded, pinned and copied to the card one call ahead (fitq.convert.runtime.streamio): the same tensors
             for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, dev)):   # pw: --position-weights (4-element calls)
                 tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
@@ -1194,9 +1220,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     shared_dn_e = down and use_shared_down and not plain
                     Ws, Vs, Hps = [], [], []
                     for p in projs:
-                        Wp = (ex.down_proj[e] if down else
+                        Wp = expert_to_device((ex.down_proj[e] if down else
                               (ex.gate_up_proj[e] if not gated else
-                               (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))).to(dev, torch.float32)
+                               (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))), dev, torch.float32)
                         Vp = ctx.rots.get(f"{rk}.out.{kp}{xm}.{e}.{p}", Wp.shape[0])
                         if two and (Vp.b <= 0 or Vp.b > BLK or BLK % Vp.b != 0):
                             raise ValueError(f"expert output rotation block {Vp.b} must divide {BLK} (the experts' output "

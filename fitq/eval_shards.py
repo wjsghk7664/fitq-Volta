@@ -64,7 +64,165 @@ TN_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
 _FLOAT_ARRAY_KEYS = frozenset({"kl", "rev_kl", "nll_o", "nll_q", "top1_prob"})
 
 
-def batch_size_from_free_bytes(batch_size: int | None, seq_len: int, free_bytes: int) -> int:
+def extract_flip_records(
+    orig_logits: torch.Tensor,
+    quant_logits: torch.Tensor,
+    kl_tok: torch.Tensor,
+    hc_flip_tok: torch.Tensor,
+    active_flat_idx: torch.Tensor,
+    *,
+    r0: int,
+    b_pred: int,
+) -> list[dict[str, Any]]:
+    """Extract per-flip diagnostic records for tokens where ``hc_flip_tok`` is True (zero overhead when none)."""
+    f_loc = torch.nonzero(hc_flip_tok, as_tuple=False).squeeze(-1)
+    if f_loc.numel() == 0:
+        return []
+    import torch.nn.functional as F
+
+    lp = F.log_softmax(orig_logits.index_select(0, f_loc).float(), dim=-1)
+    lq = F.log_softmax(quant_logits.index_select(0, f_loc).float(), dim=-1)
+    k2 = min(2, int(lp.shape[-1]))
+    t_top = lp.topk(k2, dim=-1)
+    t1_ids = t_top.indices[:, 0]
+    t_p1 = t_top.values[:, 0].exp()
+    t_margin = (t_top.values[:, 0] - t_top.values[:, 1]) if k2 >= 2 else torch.zeros_like(t_p1)
+    q_top1_val, q1_ids = lq.max(dim=-1)
+    q_for_t1 = lq.gather(-1, t1_ids.unsqueeze(-1)).squeeze(-1)
+    q_margin = q_for_t1 - q_top1_val
+    kl_sel = kl_tok.index_select(0, f_loc)
+
+    flat_pos = active_flat_idx.index_select(0, f_loc.to(device=active_flat_idx.device)).detach().cpu().tolist()
+    p1_list = t_p1.detach().cpu().tolist()
+    tm_list = t_margin.detach().cpu().tolist()
+    qm_list = q_margin.detach().cpu().tolist()
+    kl_list = kl_sel.detach().cpu().tolist()
+    t1_list = t1_ids.detach().cpu().tolist()
+    q1_list = q1_ids.detach().cpu().tolist()
+    out: list[dict[str, Any]] = []
+    for fp, tp1, tm, qm, kl_v, tid, qid in zip(flat_pos, p1_list, tm_list, qm_list, kl_list, t1_list, q1_list):
+        fp_i = int(fp)
+        out.append({
+            "row": int(r0) + fp_i // int(b_pred),
+            "pos": fp_i % int(b_pred),
+            "teacher_p1": float(tp1),
+            "teacher_margin": float(tm),
+            "quant_margin": float(qm),
+            "kl": float(kl_v),
+            "top1_id": int(tid),
+            "quant_top1_id": int(qid),
+        })
+    return out
+
+
+def write_flips_jsonl(
+    out_path: str | Path,
+    r1_flips: list[dict[str, Any]] | None,
+    r2_flips: list[dict[str, Any]] | None,
+    *,
+    n1: int,
+    text_info: dict[str, Any],
+) -> int:
+    """Write deterministic per-flip JSONL diagnostics ordered by ``(doc_id, pos)``."""
+    row_cats = text_info.get("row_categories")
+    row_sds = text_info.get("row_sub_domains")
+    combined: list[dict[str, Any]] = []
+    for rec in (r1_flips or ()):
+        doc_id = int(rec["row"])
+        combined.append((doc_id, int(rec["pos"]), rec))
+    for rec in (r2_flips or ()):
+        doc_id = int(n1) + int(rec["row"])
+        combined.append((doc_id, int(rec["pos"]), rec))
+    combined.sort(key=lambda item: (item[0], item[1]))
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    for doc_id, pos, rec in combined:
+        dom = str(row_cats[doc_id]) if (isinstance(row_cats, list) and doc_id < len(row_cats) and row_cats[doc_id] is not None) else None
+        sd = str(row_sds[doc_id]) if (isinstance(row_sds, list) and doc_id < len(row_sds) and row_sds[doc_id] is not None) else None
+        payload = {
+            "doc_id": doc_id,
+            "domain": dom,
+            "sub_domain": sd,
+            "pos": pos,
+            "teacher_p1": float(rec["teacher_p1"]),
+            "teacher_margin": float(rec["teacher_margin"]),
+            "quant_margin": float(rec["quant_margin"]),
+            "kl": float(rec["kl"]),
+            "top1_id": int(rec["top1_id"]),
+            "quant_top1_id": int(rec["quant_top1_id"]),
+        }
+        lines.append(json.dumps(payload, separators=(",", ":")))
+    from fitq.convert.runtime.atomic import atomic_write_text
+
+    atomic_write_text(dst, ("\n".join(lines) + "\n") if lines else "")
+    return len(lines)
+
+
+def arch_has_history(arch) -> bool:
+    """Return True iff ``arch`` carries attention-residual or cross-layer history."""
+    if arch is None:
+        return False
+    return bool(getattr(arch, "has_history", False)) or hasattr(arch, "final_blocks")
+
+
+def arch_uses_eager_or_history(arch) -> bool:
+    """Return True if ``arch`` uses eager attention or carried attention-residual history."""
+    if arch is None:
+        return False
+    if arch_has_history(arch):
+        return True
+    tc = getattr(arch, "tc", None)
+    return bool(tc is not None and getattr(tc, "_attn_implementation", None) == "eager")
+
+
+def _model_dir_uses_eager_or_history(
+    orig_dir: Path | None,
+    *,
+    model_settings: str | Path | None = None,
+) -> bool:
+    """Detect models using eager attention or carried attention-residual history via ``ModelSettings``."""
+    if orig_dir is None:
+        return False
+    orig_p = Path(orig_dir)
+    cfg_p = orig_p / "config.json"
+    if not cfg_p.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    attn_impl = str(tc.get("_attn_implementation") or cfg.get("_attn_implementation") or "").lower()
+    if attn_impl == "eager":
+        return True
+    try:
+        from fitq.convert import settings as fq_settings
+
+        st = fq_settings.for_model(orig_p, file=model_settings)
+        cs_kind = str((st.arch.get("carry_stream") or {}).get("kind") or "standard").lower()
+        if cs_kind in ("attn_res", "attn_res_loop"):
+            return True
+        raw_nl = st.config_int(cfg, "layers") if hasattr(st, "config_int") else None
+        n_layers = int(raw_nl) if raw_nl else int(tc.get("num_hidden_layers") or tc.get("n_layers") or 1)
+        if fq_settings.compute_carry_spec(cfg, st, n_layers).has_history:
+            return True
+    except Exception:
+        if tc.get("n_layers_per_attn_res_block") or tc.get("loop_config"):
+            return True
+    return False
+
+
+def batch_size_from_free_bytes(
+    batch_size: int | None,
+    seq_len: int,
+    free_bytes: int,
+    *,
+    eager_or_history: bool = False,
+) -> int:
     """Resolve layer forward batch size from an explicit value or free VRAM bytes."""
     if batch_size is not None:
         bs = int(batch_size)
@@ -72,6 +230,8 @@ def batch_size_from_free_bytes(batch_size: int | None, seq_len: int, free_bytes:
             raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
         return bs
     sl = max(1, int(seq_len))
+    if eager_or_history and sl >= 8192:
+        return 1
     free_gib = max(0, int(free_bytes)) / float(1 << 30)
     if free_gib >= 48.0:
         return max(1, min(16, 32768 // sl))
@@ -376,6 +536,8 @@ def pack_pass_result(
     scored = pass_res["scored"]
     for key, dt in SCORED_ARRAY_SPECS:
         arrays[f"{prefix}_{key}"] = np.asarray(scored[key][loc_r, loc_p], dtype=dt)
+    if pass_res.get("flips") is not None:
+        meta["flips"] = [{**rec, "row": int(rec["row"]) + int(r0)} for rec in pass_res["flips"]]
 
     tn_scored = pass_res.get("tn_scored")
     tn_mask_np = pass_res.get("tn_mask_np")
@@ -636,15 +798,21 @@ def _reconstruct_pass_from_shards(
     # Collect per-pass metadata consistent across active shards
     tensors_applied = a8_matrices = 0
     skipped_tables: list[str] = []
+    has_flips = False
+    merged_flips: list[dict[str, Any]] = []
     for meta, _arrs in shards:
-        if str(meta["passes"][pass_key]["status"]) == "ok":
+        pm_s = meta["passes"][pass_key]
+        if str(pm_s["status"]) == "ok":
             tensors_applied = int(meta["tensors_applied"])
             a8_matrices = int(meta["a8_matrices"])
+            if "flips" in pm_s and pm_s["flips"] is not None:
+                has_flips = True
+                merged_flips.extend(pm_s["flips"])
         for st_name in meta.get("skipped_tables") or ():
             if st_name not in skipped_tables:
                 skipped_tables.append(str(st_name))
 
-    return {
+    out_pass: dict[str, Any] = {
         "scored": scored,
         "score_mask_np": score_mask_np,
         "tn_scored": tn_scored,
@@ -655,7 +823,11 @@ def _reconstruct_pass_from_shards(
         "a8_matrices": a8_matrices,
         "skipped_tables": skipped_tables,
         "row_lens": row_lens_full,
-    }, False
+    }
+    if has_flips:
+        merged_flips.sort(key=lambda rec: (int(rec["row"]), int(rec["pos"])))
+        out_pass["flips"] = merged_flips
+    return out_pass, False
 
 
 def merge_shard_payloads(
@@ -785,11 +957,13 @@ def save_shard_plan(
     if ids_2 is not None and score_mask_2 is not None:
         tensor_dict["ids_2"] = ids_2.detach().cpu().contiguous()
         tensor_dict["score_mask_2"] = score_mask_2.detach().cpu().contiguous()
-    torch.save(tensor_dict, tensors_path)
+    from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
+
+    atomic_torch_save(tensor_dict, tensors_path)
 
     meta_path = plan_dir / "plan_meta.json"
     meta_out = {**plan_meta, "tensors_file": tensors_path.name}
-    meta_path.write_text(json.dumps(meta_out, sort_keys=True), encoding="utf-8")
+    atomic_write_json(meta_path, meta_out, sort_keys=True)
     return meta_path
 
 
@@ -828,6 +1002,7 @@ def run_sharded_eval(
     batch_size: int | None,
     logit_chunk: int,
     activation: str,
+    sim_tp: int = 1,
     dtype: str,
     model_settings: str | Path | None,
     trust_remote_code: bool,
@@ -838,6 +1013,7 @@ def run_sharded_eval(
     extract_row_lens_fn: Callable[[torch.Tensor, dict], list[int]],
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
+    collect_flips: bool = False,
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
     query_free_vram_fn: Callable[[list[str]], int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str], bool, int, int] | None:
@@ -849,15 +1025,19 @@ def run_sharded_eval(
     stagger_s = parse_stagger_seconds()
     vram_fn = query_min_free_vram_bytes if query_free_vram_fn is None else query_free_vram_fn
     min_free_b = 0 if batch_size is not None else int(vram_fn(gpu_ids))
+    eager_or_hist = _model_dir_uses_eager_or_history(orig_dir, model_settings=model_settings)
 
     n1 = int(ids_1.shape[0])
     s1 = int(ids_1.shape[1])
-    eff_bs_1 = batch_size_from_free_bytes(batch_size, s1, min_free_b)
+    eff_bs_1 = batch_size_from_free_bytes(batch_size, s1, min_free_b, eager_or_history=eager_or_hist)
     row_lens_1 = extract_row_lens_fn(ids_1, text_info_1)
 
     n2 = int(ids_2.shape[0]) if (dual_pass and ids_2 is not None) else 0
     s2 = int(ids_2.shape[1]) if (dual_pass and ids_2 is not None) else 0
-    eff_bs_2 = batch_size_from_free_bytes(batch_size, s2, min_free_b) if (dual_pass and ids_2 is not None) else 0
+    eff_bs_2 = (
+        batch_size_from_free_bytes(batch_size, s2, min_free_b, eager_or_history=eager_or_hist)
+        if (dual_pass and ids_2 is not None) else 0
+    )
     row_lens_2 = extract_row_lens_fn(ids_2, text_info_2) if (dual_pass and ids_2 is not None and text_info_2 is not None) else []
 
     raw_ranges_1 = compute_batch_aligned_ranges(n1, len(gpu_ids), eff_bs_1, row_lens=row_lens_1)
@@ -948,6 +1128,7 @@ def run_sharded_eval(
         "kl_mask_mode": kl_mask_mode_val,
         "dual_pass": bool(dual_pass and pass2_plan is not None),
         "num_shards": m_spawn,
+        "collect_flips": bool(collect_flips),
         "pass1": pass1_plan,
         "pass2": pass2_plan,
     }
@@ -989,6 +1170,7 @@ def run_sharded_eval(
                     "--orig", str(orig_dir),
                     "--quant", str(quant_path),
                     "--activation", activation,
+                    "--sim-tp", str(int(sim_tp)),
                     "--dtype", dtype,
                     "--logit-chunk", str(int(logit_chunk)),
                     "--device", w_dev,
@@ -1041,6 +1223,7 @@ def run_eval_shard_worker(
     orig_dir: Path,
     quant_path: Path,
     activation: str,
+    sim_tp: int = 1,
     dtype: str,
     dev: torch.device,
     dt: torch.dtype,
@@ -1119,6 +1302,13 @@ def run_eval_shard_worker(
         base_pname = p_plan.get("pass_name")
         pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
         try:
+            pass_extra = {}
+            if "num_shards" in inspect.signature(run_pass_fn).parameters:
+                pass_extra["num_shards"] = m
+            if "sim_tp" in inspect.signature(run_pass_fn).parameters:
+                pass_extra["sim_tp"] = int(sim_tp)
+            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_pass_fn).parameters:
+                pass_extra["collect_flips"] = True
             res = run_pass_fn(
                 arch,
                 hx,
@@ -1142,6 +1332,7 @@ def run_eval_shard_worker(
                 dev_str=dev_str,
                 quiet=quiet,
                 noise_idx_override=loc_noise,
+                **pass_extra,
             )
             return res, "ok", r0, r1
         except torch.cuda.OutOfMemoryError:
@@ -1204,6 +1395,13 @@ def run_eval_shard_worker(
                 assert p2_plan is not None and ids_2 is not None and score_mask_2 is not None
                 idx_p2 = len(fused_specs)
                 fused_specs.append(_make_spec(p2_plan, ids_2, score_mask_2, r0_2, r1_2, allow_oom=True))
+            passes_extra = {}
+            if "num_shards" in inspect.signature(run_passes_fn).parameters:
+                passes_extra["num_shards"] = m
+            if "sim_tp" in inspect.signature(run_passes_fn).parameters:
+                passes_extra["sim_tp"] = int(sim_tp)
+            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_passes_fn).parameters:
+                passes_extra["collect_flips"] = True
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,
@@ -1212,6 +1410,7 @@ def run_eval_shard_worker(
                 dev=dev, dt=dt, dtype=dtype,
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 release_untied_embed=True,
+                **passes_extra,
             )
             r1_res = fused_res[idx_p1] if idx_p1 >= 0 else None
             p1_status = "ok" if r1_res is not None else "empty"

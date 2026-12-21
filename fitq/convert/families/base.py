@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -20,6 +21,7 @@ from fitq.convert.families._common import (
     DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES,
     DEFAULT_OFFLOAD_HEADROOM_BYTES,
     DEFAULT_OFFLOAD_TAP_CHUNK,
+    EXPERT_SOURCE_MODES,
     OFFLOAD_EXPERTS_MODES,
     _attr,
     dispatch_grouped_experts,
@@ -32,6 +34,8 @@ from fitq.convert.families._common import (
 )
 from fitq.convert.settings import DEFAULT_FP32_LEAVES, SettingsError, discover_hf_classes, for_model
 
+_EXPERT_MMAP_LOGGED_KEYS: set[tuple[int, int]] = set()
+
 
 class FamilyAdapter(ABC):
     """Canonical lifecycle contract for every FITQ model family."""
@@ -42,6 +46,10 @@ class FamilyAdapter(ABC):
     read_pool = None
     offload_experts: str = "auto"
     offload_expert_chunk: int | None = None
+    expert_source: str = "copy"
+    # Families whose read_layer serves checkpoint routed experts directly (or as strided views of the
+    # checkpoint's own pages without renaming/restacking/concatenating) opt in by setting this True.
+    expert_source_mmap_ok: bool = False
     offload_tap_chunk: int | None = None
     offload_vram_headroom_bytes: int = DEFAULT_OFFLOAD_HEADROOM_BYTES
     offload_chunk_budget_bytes: int = DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES
@@ -225,6 +233,7 @@ class FamilyAdapter(ABC):
         mode: str = "auto",
         chunk_size: int | None = None,
         *,
+        source: str = "auto",
         vram_headroom_bytes: int | None = None,
         chunk_budget_bytes: int | None = None,
         tap_chunk: int | None = None,
@@ -236,12 +245,31 @@ class FamilyAdapter(ABC):
             if isinstance(chunk_size, bool) or int(chunk_size) < 1:
                 raise ValueError(f"offload_expert_chunk must be a positive integer >= 1, got {chunk_size!r}")
             chunk_size = int(chunk_size)
+        if source not in EXPERT_SOURCE_MODES:
+            raise ValueError(f"expert_source must be one of {EXPERT_SOURCE_MODES}, got {source!r}")
+        is_auto = (source == "auto")
+        if is_auto:
+            eff_source = (
+                "mmap"
+                if (os.name == "posix" and getattr(self, "expert_source_mmap_ok", False) and mode != "never")
+                else "copy"
+            )
+        else:
+            if source == "mmap" and not getattr(self, "expert_source_mmap_ok", False):
+                raise ValueError(
+                    f"expert source 'mmap' is not supported for code path {self.CODE_PATH!r}: its read path does not "
+                    f"preserve the checkpoint's routed-expert layout directly, so there is nothing to share; "
+                    f"use --expert-source copy"
+                )
+            eff_source = source
         if tap_chunk is not None:
             if isinstance(tap_chunk, bool) or int(tap_chunk) < 0:
                 raise ValueError(f"tap_chunk must be a non-negative integer >= 0, got {tap_chunk!r}")
             self.offload_tap_chunk = int(tap_chunk)
         self.offload_experts = mode
         self.offload_expert_chunk = chunk_size
+        self.expert_source = eff_source
+        self._expert_source_auto = is_auto
         if vram_headroom_bytes is not None:
             self.offload_vram_headroom_bytes = max(0, int(vram_headroom_bytes))
         if chunk_budget_bytes is not None:
@@ -257,7 +285,7 @@ class FamilyAdapter(ABC):
         if d.type != "cuda" or not torch.cuda.is_available():
             return None
         try:
-            free_b, _ = torch.cuda.mem_get_info(d)
+            free_b, _ = _cap_mem_get_info(d)
             cached = max(0, int(torch.cuda.memory_reserved(d)) - int(torch.cuda.memory_allocated(d)))
             return int(free_b) + cached
         except Exception:
@@ -382,8 +410,44 @@ class FamilyAdapter(ABC):
     def layer_names(self, l: int) -> list[str]:
         return self.ck.names(self.layer_prefix(l))
 
+    def expert_tensor_names(self, prefix: str = "") -> tuple[str, ...]:
+        """Module-space routed-expert tensor names under ``prefix`` (fallback source names for ``--expert-source mmap``)."""
+        ex_cfg = (self.st.arch.get("experts") or {}) if hasattr(self, "st") and self.st is not None else {}
+        ex_mod = ex_cfg.get("module")
+        if not ex_mod:
+            return ()
+        full_mod = (prefix + ex_mod) if prefix else ex_mod
+        return (f"{full_mod}.gate_up_proj", f"{full_mod}.down_proj")
+
     def read_layer(self, l: int, pool=None) -> dict:
-        return read_layer_tensors(self.ck, self.layer_prefix(l), self.layer_names(l), pool=pool)
+        p = self.layer_prefix(l)
+        names = self.layer_names(l)
+        use_mmap = getattr(self, "expert_source", "copy") == "mmap"
+        mm_sel = set(getattr(self, "expert_source_names", self.expert_tensor_names)(p)) if use_mmap else ()
+        if use_mmap and getattr(self, "_expert_source_auto", False):
+            ck_blocks = getattr(self.ck, "blocks", ())
+            if any(k in ck_blocks for k in mm_sel if k in names):
+                use_mmap = False
+                mm_sel = ()
+        raw = read_layer_tensors(self.ck, p, names, pool=pool, mmap_names=mm_sel)
+        if use_mmap:
+            mm_hit = [
+                k[len(p) :]
+                for k in names
+                if k in mm_sel and k[len(p) :] in raw and torch.is_tensor(raw[k[len(p) :]])
+            ]
+            if mm_hit:
+                custom_log = getattr(self, "offload_log", None)
+                log_key = (os.getpid(), id(custom_log) if custom_log is not None else 0)
+                if log_key not in _EXPERT_MMAP_LOGGED_KEYS:
+                    _EXPERT_MMAP_LOGGED_KEYS.add(log_key)
+                    mapped_b = sum(raw[r].numel() * raw[r].element_size() for r in mm_hit)
+                    log_fn = custom_log or (lambda m: print(m, flush=True))
+                    log_fn(
+                        f"expert-source mmap: active ({len(mm_hit)} expert tensors, "
+                        f"{mapped_b / 2**30:.2f} GiB/layer shared via OS page cache)"
+                    )
+        return raw
 
     @abstractmethod
     def new_layer(self, l: int) -> nn.Module:
