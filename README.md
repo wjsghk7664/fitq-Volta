@@ -93,17 +93,39 @@ TORCH_CUDA_ARCH_LIST="7.0" python3 -m fitq.convert.runtime.build --arch sm_70
 
 ### Recommended V100 Conversion Presets
 
-> **Single-GPU vs Multi-Node TP Note (`v1.0.5+`):** Upstream `6d336d2` makes universal multi-node TP (`128-wide cut blocks`) the default. For single-GPU consumer/V100 serving (e.g. `AmpereXceed-Dense` / `VoltaXceed-Dense` / `BlackwellXceed-Dense`) where maximum `rot_in=512/4096` Hadamard quality is preferred, pass `--single-node`.
+> [!IMPORTANT]
+> **`--single-node` Flag Required for Maximum Single-GPU Quality (`v1.0.5+`):**  
+> Upstream `6d336d2` changed the default to **universal multi-node TP** (`rot_in <= 128` on row-sharded projections such as `o_proj`/`down_proj`).
+>
+> | Target Serving Setup | Flag | Hadamard Rotation (`rot_in`) | When to Use |
+> | --- | --- | --- | --- |
+> | **Single GPU** *(RTX 3060/3090/4090/5090, 1× V100, `AmpereXceed-Dense` / `VoltaXceed-Dense` / `BlackwellXceed-Dense`)* | **`--single-node`** | **Uncapped (`512` / `4096`)** | **Recommended for single-card serving** — stronger outlier spreading & lower KL/PPL |
+> | **Multi-GPU Tensor Parallel** *(`--tp 2 / 4 / 8`)* | *(default, omit `--single-node`)* | `<= 128` on TP-cut projections | Required if the output `.fitq` will be sharded across multiple GPUs with TP |
 
 ```bash
-# 1. Fast preset (recommended for >= 3.5-4.0 bpw: 1-sided H_in LDLQ + two-sided Hadamard + fused keep512)
-FITQ_SYRK=torch python3 -m fitq quantize   --model Qwen/Qwen3-8B --bpw 4.0   --quality fast --effort keep512 --calib-rows 64 --seq-len 1024   --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-8B-FITQ-4.0bpw
+# 1. Fast preset — Single-GPU highest rotation quality (--single-node + fused keep512)
+FITQ_SYRK=torch python3 -m fitq quantize \
+  --model Qwen/Qwen3-8B --bpw 4.0 --single-node \
+  --quality fast --effort keep512 --calib-rows 64 --seq-len 1024 \
+  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-8B-FITQ-4.0bpw
 
-# 2. Standard preset (2-sided H_out + 1x effort; pass --keep-work once to cache calib/ and hout/ for other bpw variants!)
-FITQ_SYRK=torch python3 -m fitq quantize   --model Qwen/Qwen3-8B --bpw 4.0   --quality standard --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-8B-FITQ-4.0bpw-std
+# 2. Standard preset — Single-GPU (2-sided H_out + 1x effort; add --keep-work to cache calib/ and hout/)
+FITQ_SYRK=torch python3 -m fitq quantize \
+  --model Qwen/Qwen3-8B --bpw 4.0 --single-node \
+  --quality standard \
+  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-8B-FITQ-4.0bpw-std
 
-# 3. Max quality preset (best for <= 3.0 bpw or MoE per-expert allocation: KL sensitivity + 2-sided H_out + 2x)
-FITQ_SYRK=torch python3 -m fitq quantize   --model Qwen/Qwen3-30B-A3B --vram 24GiB --context 32k   --quality max --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-30B-A3B-FITQ-24G
+# 3. Max quality preset — Single-GPU (best for <= 3.0 bpw or MoE: KL sensitivity + 2-sided H_out + 2x)
+FITQ_SYRK=torch python3 -m fitq quantize \
+  --model Qwen/Qwen3-30B-A3B --vram 24GiB --context 32k --single-node \
+  --quality max \
+  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-30B-A3B-FITQ-24G
+
+# 4. Multi-GPU Tensor-Parallel serving (--tp 2/4/8): simply omit --single-node (128-wide universal TP default)
+FITQ_SYRK=torch python3 -m fitq quantize \
+  --model Qwen/Qwen3-30B-A3B --bpw 4.0 \
+  --quality max \
+  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-30B-A3B-FITQ-TP
 ```
 
 ### Environment Variables Added in `fitq-Volta`
