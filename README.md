@@ -10,23 +10,30 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0%20%2B%20CC--BY--4.0-yellow.svg" alt="License" /></a>
 </p>
 
-**NVIDIA Volta (`sm_70` / Tesla V100 16 GB & 32 GB) fork of [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)** — producing **100% bit-exact FITQ 1.0** checkpoints on Tesla V100 with **FP16 HMMA Tensor Core acceleration (up to 8.9× faster Gram/SYRK & 3.8×–4.5× faster forward/capture vs software-emulated BF16)** and **zero quality regression**.
+**NVIDIA Volta (`sm_70` / Tesla V100 16 GB & 32 GB) fork of [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)** producing **100% bit-exact FITQ 1.0** checkpoints on Tesla V100.
+
+Uses **FP16 HMMA Tensor Core acceleration** vs software-emulated BF16 — up to **8.9× faster Gram/SYRK** and **3.8×–4.5× faster forward/capture** with **zero quality regression**.
 
 **Jump to:** [Quick Start](#quick-start-on-tesla-v100-sm_70) · [Why `fitq-Volta`?](#why-fitq-volta) · [V100 Benchmarks](#measured-tesla-v100-sm_70-benchmarks) · [Upstream Sync (`v1.0.5+`)](#upstream-sync-morrowmakefitq-v103--v105) · [Verification](#verification--conformance) · [Licenses](#licenses--attribution)
 
 > [!NOTE]
 > **Upstream Attribution & License Notice**
-> - Public fork of [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq) (`Copyright 2026 Morrowmake`). All original format design, codebooks, verifier, and converter code are by **Morrowmake** under [**Apache-2.0**](LICENSE) (see [NOTICE](NOTICE), [CITATION.cff](CITATION.cff), [UPSTREAM_README.md](UPSTREAM_README.md)).
-> - [`FORMAT.md`](FORMAT.md) and [`vectors/`](vectors/) remain **unmodified** under [**CC-BY-4.0**](LICENSE-CC-BY-4.0). Volta (`sm_70`) modifications are released under [**Apache-2.0**](LICENSE).
+>
+> - Public fork of [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq) (`Copyright 2026 Morrowmake`).
+>
+> - Original format design, codebooks, verifier, and converter code are by **Morrowmake** under [**Apache-2.0**](LICENSE) ([NOTICE](NOTICE), [CITATION.cff](CITATION.cff), [UPSTREAM_README.md](UPSTREAM_README.md)).
+>
+> - [`FORMAT.md`](FORMAT.md) and [`vectors/`](vectors/) remain **unmodified** under [**CC-BY-4.0**](LICENSE-CC-BY-4.0); Volta (`sm_70`) modifications are [**Apache-2.0**](LICENSE).
 
 ---
 
 ## Quick Start on Tesla V100 (`sm_70`)
 
 ### 1. Requirements
+
 - **CUDA Toolkit 12.4 – 12.9** (`nvcc` + `g++` + `ninja`) for building the 6 `sm_70` `.so` extensions *(CUDA 13+ dropped `sm_70`)*.
 - **PyTorch 2.3+** (tested on `PyTorch 2.6.0+cu124`, Python 3.12, `transformers 4.57.3` & `5.x`).
-- **No compiler on conversion host?** Build `torch_ext/` once on a matching `(torch, cuda, python)` host and copy into `fitq/convert/torch_ext/` — `prebuilt_complete()` runs with **zero `nvcc` required**.
+- **No compiler on conversion host?** Build `torch_ext/` on a matching `(torch, cuda, python)` host and copy to `fitq/convert/torch_ext/` — `prebuilt_complete()` runs with **zero `nvcc`**.
 
 ### 2. Install & Prebuild `sm_70` Kernels
 
@@ -43,6 +50,7 @@ TORCH_CUDA_ARCH_LIST="7.0" python3 -m fitq.convert.runtime.build --arch sm_70
 
 > [!IMPORTANT]
 > **`--single-node` Required for Maximum Single-GPU Quality (`v1.0.5+`)**
+>
 > Upstream `6d336d2` changed the default to **universal multi-node TP** (`rot_in <= 128` on row-sharded projections).
 
 | Target Serving Setup | Flag | Rotation (`rot_in`) | When to Use |
@@ -91,8 +99,10 @@ FITQ_SYRK=torch python3 -m fitq quantize \
 Upstream `Morrowmake/fitq` targets NVIDIA Ampere+ (`sm_80+`) and defaults to `torch.bfloat16`:
 
 1. **Blocked on `sm_70`**: The 6 CUDA encoders use Ampere `redux.sync` intrinsics (`__reduce_*_sync`), and guards reject `major < 8`.
-2. **9.2× V100 `BF16` Penalty**: Volta has no BF16 Tensor Cores — `torch.bfloat16` falls back to **`10.75 TFLOPS`** software emulation (vs **`99.20 TFLOPS`** native FP16 HMMA and `14.32 TFLOPS` FP32).
-3. **PyTorch `< 2.7` / `transformers 4.x` Gaps**: Legacy V100 servers (`PyTorch 2.6 + CUDA 12.4`, `transformers 4.x`) lack `shared_memory_per_block_optin` (96 KiB), `pci_domain_id`, `torch.mm(..., out_dtype=fp32)`, and `transformers 5.x` mask APIs.
+2. **9.2× V100 `BF16` Penalty**: Volta lacks BF16 Tensor Cores, so `torch.bfloat16` drops to **`10.75 TFLOPS`** software emulation.
+   - Compare against **`99.20 TFLOPS`** native FP16 HMMA and `14.32 TFLOPS` FP32.
+3. **PyTorch `< 2.7` / `transformers 4.x` Gaps**: Legacy V100 servers (`PyTorch 2.6 + CUDA 12.4`, `transformers 4.x`) lack key APIs:
+   - Missing `shared_memory_per_block_optin` (96 KiB), `pci_domain_id`, `torch.mm(..., out_dtype=fp32)`, and `transformers 5.x` mask APIs.
 
 `fitq-Volta` resolves all three while keeping **`sm_80+` codegen 100% untouched** and matching all **19 golden spec vectors (`0 differences`)**.
 
@@ -119,7 +129,8 @@ Upstream `Morrowmake/fitq` targets NVIDIA Ampere+ (`sm_80+`) and defaults to `to
 | **`fitq-Volta` `FP16` `fast keep512`** | — | 0s | **19s** | **119s** | **208s (3.5m)** | 0.05477 | 89.60% | 99.59% | 0.115% | 7.184 (+4.02%) | PASS |
 | `fitq-Volta` `FP16` `fast 1x` (`K=1024`) | — | 0s | 60s | 190s | 320s (5.3m) | 0.05560 | 89.81% | 99.67% | 0.023% | 7.212 (+4.42%) | PASS |
 
-- **Identical Quality**: `BF16` vs `FP16` `standard` match on `Top-5` (`99.77%`), `HC_flip` (`0.046%`), and `PPL` (`Δ = +0.002`), while `H_out` runs **4.5× faster** and `capture` **3.8× faster** (scaling to **5×–8×** on `8B–70B`).
+- **Identical Quality**: `BF16` vs `FP16` `standard` match on `Top-5` (`99.77%`), `HC_flip` (`0.046%`), and `PPL` (`Δ = +0.002`).
+  - `H_out` runs **4.5× faster** and `capture` **3.8× faster** (scaling to **5×–8×** on `8B–70B`).
 - **Use `--effort keep512` (not `keep256`) for `--quality fast`**: Fused kernels activate for `K >= 512` — **14% faster AND better KL** (`0.05477` vs `0.05756`).
 - **Zero Errors**: `0` truncation re-runs (`0.0000%`), `19/19` golden vectors matched, `0` FP16 overflows (with auto FP32 promotion guard).
 
@@ -143,7 +154,9 @@ Upstream `Morrowmake/fitq` targets NVIDIA Ampere+ (`sm_80+`) and defaults to `to
 
 ### 4. `v1.0.5+` Real-Hardware Verification on Tesla V100-SXM2-16GB (`Qwen3-0.6B` @ 4.0 bpw)
 
-Measured after merging all 60 upstream commits (`v1.0.5+` / `6d336d2`) on `6× Tesla V100-SXM2-16GB` (`CUDA 12.8`, `PyTorch 2.6.0+cu124`, `--quality fast --effort keep512 --calib-rows 64 --seq-len 1024`, exact FP32 `fitq eval` A8 on 24 held-out docs × 1024 tok):
+Measured after merging all 60 upstream commits (`v1.0.5+` / `6d336d2`) on `6× Tesla V100-SXM2-16GB` (`CUDA 12.8`, `PyTorch 2.6.0+cu124`):
+
+- **Settings**: `--quality fast --effort keep512 --calib-rows 64 --seq-len 1024`; exact FP32 `fitq eval` A8 on 24 held-out docs × 1024 tok.
 
 | Setup (`Qwen3-0.6B` @ 4.0 bpw) | Convert Time | Native TP / `rot_in` | `KL_mean` ↓ | `KL_macro` ↓ | `Worst-Row KL` ↓ | `Top-1` ↑ | `PPL` (`5.157`) | `verify` |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -152,8 +165,12 @@ Measured after merging all 60 upstream commits (`v1.0.5+` / `6d336d2`) on `6× T
 | `3× V100` *(default TP)* | **110.9s** | `TP=1,2,4,8` (`128:56, 1024:141`) | 0.05474 | 0.04787 | 0.12920 | 90.04% | 5.368 (+4.10%) | PASS |
 | `6× V100` (`--single-node`) | **110.3s** *(**1.66×** vs `1×`)* | `TP=1` (`1024:169, 2048:28`) | — | — | — | — | — | PASS |
 
-- **All 7 FITQ 1.0 Codes (`t2`–`t6`)**: **0-bit exact** vs `generic` reference AND **0-bit exact (`0.0e+00` diff)** on the new fused `encode_ldlq_fused` (`encode_tiles_ldlq` + 1-sync `status_acc`) path (`1.51–4.72 M w/s` unit-variance throughput at default `keep`).
-- **Batched FP64 Cholesky Inverse (`64 × 256×256`)**: `35.67 ms → 16.37 ms` (**2.18× speedup**, `rtol ≤ 1e-12` PASS); zero-`nvcc` `prebuilt_complete((7, 0))` verified on a compiler-free V100 host.
+- **All 7 FITQ 1.0 Codes (`t2`–`t6`)**:
+  - **0-bit exact** vs `generic` reference and **0-bit exact (`0.0e+00` diff)** on fused `encode_ldlq_fused` (`encode_tiles_ldlq` + 1-sync `status_acc`).
+  - Unit-variance throughput: `1.51–4.72 M w/s` at default `keep`.
+- **Batched FP64 Cholesky Inverse (`64 × 256×256`)**:
+  - `35.67 ms → 16.37 ms` (**2.18× speedup**, `rtol ≤ 1e-12` PASS).
+  - Zero-`nvcc` `prebuilt_complete((7, 0))` verified on a compiler-free V100 host.
 
 ---
 
@@ -161,9 +178,16 @@ Measured after merging all 60 upstream commits (`v1.0.5+` / `6d336d2`) on `6× T
 
 Merges **all 60 upstream commits** (`v1.0.2` → `v1.0.5+` / `6d336d2`) while preserving 100% of Volta `sm_70` acceleration:
 
-- **16 GiB VRAM & Memory Hardening**: 16 GiB conversion guards, FP64 PSD 3× VRAM spike fix (`7ebb1fd`), live-VRAM Cholesky + `--max-host-ram`, batched FP64 Cholesky inverse (`cc33ee1`), `/dev/shm` stale-PID reaper (`c2a26e1`), and `--expert-source mmap`.
-- **Fused Kernels & Multi-Backend**: Fused `16×16` LDLQ scale/dequant/diff across all 7 codes (unlocked on `sm_70`), SyAv + SM120/121 fused `t2`/`t3`, remote CUDA/MPS encoding (`remote_pmsplit.py` with `sm_70` workers), Apple Metal MPS, and AMD ROCm/HIP Wave32.
-- **Calibration, Models & Tooling**: `--pack-mode single-doc` default, `conv1d` seam masking, `fitq self-calib`, `Tencent Hy4-Flash` (`hy_v4_flash`), asymmetric `--vram` & PP planner, `--table`, `--role-widths`, `--sim-tp`, `--dump-flips`, overlap checks, and universal TP default with `--single-node`.
+- **16 GiB VRAM & Memory Hardening**:
+  - 16 GiB conversion guards, FP64 PSD 3× VRAM spike fix (`7ebb1fd`), and live-VRAM Cholesky + `--max-host-ram`.
+  - Batched FP64 Cholesky inverse (`cc33ee1`), `/dev/shm` stale-PID reaper (`c2a26e1`), and `--expert-source mmap`.
+- **Fused Kernels & Multi-Backend**:
+  - Fused `16×16` LDLQ scale/dequant/diff across all 7 codes (unlocked on `sm_70`) plus SyAv + SM120/121 fused `t2`/`t3`.
+  - Remote CUDA/MPS encoding (`remote_pmsplit.py` with `sm_70` workers), Apple Metal MPS, and AMD ROCm/HIP Wave32.
+- **Calibration, Models & Tooling**:
+  - `--pack-mode single-doc` default, `conv1d` seam masking, `fitq self-calib`, and `Tencent Hy4-Flash` (`hy_v4_flash`).
+  - Asymmetric `--vram` & PP planner, `--table`, `--role-widths`, `--sim-tp`, `--dump-flips`, and overlap checks.
+  - Universal TP default paired with `--single-node` for uncapped single-GPU rotations.
 
 <details>
 <summary><b>File-Level Summary of Changes vs Upstream (<code>6d336d2</code>)</b></summary>
@@ -176,7 +200,7 @@ Merges **all 60 upstream commits** (`v1.0.2` → `v1.0.5+` / `6d336d2`) while pr
 | `fitq/convert/families/*.py`, `fitq/convert/runtime/clock.py` | Portable compute dtype, mask helper, and `pci_domain_id` guard for PyTorch `< 2.7` | Unchanged on `sm_80+` |
 | `fitq/convert/{hout,ends,a8,driver}.py` | Native FP16 Tensor Core path on Volta `(7, 0)` with `<= 60000` auto-FP32 overflow guard | Unchanged on `sm_80+` |
 | `fitq/convert/enc/pmsplit_sm12x.cu` | Spill-free `cc_major == 7` `NT=512, MIN_BLKS=2` dispatch (+17% to +40%, 0-bit exact) + `encode_tiles_ldlq` | **None** (`cc_major == 7` guard) |
-| `fitq/convert/{layer,driver_workers,driver,runner}.py`, `capshard.py` | Multi-GPU Dense LPT lockstep bin-packing, zero-copy Lead Bin 0 reservation, in-place CPU `finalize_accum`, 20 ms polling, 16 GB GC-thrash guard | Improves multi-GPU dense balance; unchanged on 1-GPU & `>= 48 GB` |
+| `fitq/convert/{layer,driver_workers,driver,runner}.py`, `capshard.py` | Multi-GPU Dense LPT bin-packing, zero-copy Lead Bin 0, in-place CPU `finalize_accum`, 20 ms polling, 16 GB GC-thrash guard | Improves multi-GPU dense balance; unchanged on 1-GPU & `>= 48 GB` |
 
 </details>
 
@@ -196,7 +220,8 @@ python3 -m fitq verify ./your-model-FITQ
 
 ## Licenses & Attribution
 
-- **Software, Converter & CUDA Encoders (`fitq/`, `reader2/`, `check_spec.py`, Volta `sm_70` modifications):** [Apache License 2.0](LICENSE) — Original `Copyright 2026 Morrowmake`; Volta fork `Copyright 2026 wjsghk7664`.
+- **Software, Converter & CUDA Encoders (`fitq/`, `reader2/`, `check_spec.py`, Volta `sm_70` modifications):** [Apache License 2.0](LICENSE)
+  - Original `Copyright 2026 Morrowmake`; Volta fork `Copyright 2026 wjsghk7664`.
 - **FITQ 1.0 Specification (`FORMAT.md`) & Test Vectors (`vectors/`):** [CC-BY-4.0](LICENSE-CC-BY-4.0) — `Copyright 2026 Morrowmake`.
 - **Bundled Calibration/Eval Text (`fitq/text/*.jsonl.gz`):** Third-party open datasets; see [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md).
 - **Attribution & Upstream Contributors:** See [`NOTICE`](NOTICE), [`CHANGELOG.md`](CHANGELOG.md), [`CITATION.cff`](CITATION.cff), and [`UPSTREAM_README.md`](UPSTREAM_README.md) (per Apache-2.0 §4(d)).
