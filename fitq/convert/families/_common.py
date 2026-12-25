@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
 from fitq.convert.mapped_rows import gather_mapped_rows
-from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info, mm_f32
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info, mm_f32, supports_grouped_mm
 
 _ROUTER_OK: dict = {}
 
@@ -234,7 +234,8 @@ def pin_router(mod, routers: dict):
     key = (cls, routers[cls.__name__], getattr(mod, "norm_topk_prob", None))
     if key not in _ROUTER_OK:
         g = torch.Generator().manual_seed(0)
-        x = torch.randn(64, mod.weight.shape[1], generator=g).to(mod.weight.device, mod.weight.dtype)
+        rw = mod.weight if hasattr(mod, "weight") else mod.proj.weight
+        x = torch.randn(64, rw.shape[1], generator=g).to(rw.device, rw.dtype)
         ref, own = cls.forward(mod, x), route(mod, x)
         k = own[2].shape[-1]
         ok = torch.equal(ref[0], own[0]) and ref[1].dtype == own[1].dtype and torch.allclose(
@@ -555,7 +556,7 @@ def _is_standard_swiglu_experts(ex, post_expert_fn) -> bool:
 
 def _can_use_grouped_mm_autograd(ex, hidden_states: torch.Tensor, *, post_expert_fn=None) -> bool:
     return (
-        hidden_states.is_cuda and not getattr(torch.version, "hip", None)
+        hidden_states.is_cuda and supports_grouped_mm(hidden_states.device)
         and hidden_states.dtype == torch.bfloat16
         and ex.gate_up_proj.dtype == hidden_states.dtype and ex.down_proj.dtype == hidden_states.dtype
         and not getattr(ex, "_force_loop", False) and hasattr(F, "grouped_mm")
@@ -791,7 +792,7 @@ def _can_use_grouped_mm(ex, hidden_states: torch.Tensor, *, post_expert_fn=None,
     grad_on = torch.is_grad_enabled()
     dtypes = (torch.bfloat16,) if grad_on else (torch.bfloat16, torch.float16)
     return (
-        hidden_states.is_cuda and not getattr(torch.version, "hip", None)
+        hidden_states.is_cuda and supports_grouped_mm(hidden_states.device)
         and hidden_states.dtype in dtypes
         and ex.gate_up_proj.dtype == hidden_states.dtype and ex.down_proj.dtype == hidden_states.dtype
         and (allow_grad or not grad_on) and not getattr(ex, "_force_loop", False)

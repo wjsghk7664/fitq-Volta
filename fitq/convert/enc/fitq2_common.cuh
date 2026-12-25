@@ -146,6 +146,100 @@ __device__ __forceinline__ uint32_t fitq2_hip_reduce_max_sync(unsigned long long
 #ifndef __reduce_max_sync
 #define __reduce_max_sync(m, v) fitq2_hip_reduce_max_sync((m), (v))
 #endif
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+// FITQ2_SM7X_REDUCE_POLYFILL: Volta (sm_70) and Turing (sm_75) lack Ampere+ redux.sync
+// (__reduce_{add,min,max,or}_sync). Emulate bit-identically using warp shuffles (__shfl_xor_sync
+// fast path for full-warp masks, exact __ffs/__shfl_sync loop for partial masks).
+template <typename T>
+__device__ __forceinline__ T fitq2_sm7x_reduce_add_sync(unsigned mask, T v) {
+    if (mask == 0xFFFFFFFFu) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        return v;
+    }
+    T acc = (T)0;
+    unsigned m = mask;
+    while (m) {
+        int src = __ffs(m) - 1;
+        acc += __shfl_sync(mask, v, src);
+        m &= m - 1u;
+    }
+    return acc;
+}
+
+template <typename T>
+__device__ __forceinline__ T fitq2_sm7x_reduce_min_sync(unsigned mask, T v) {
+    if (mask == 0xFFFFFFFFu) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            T o = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+            if (o < v) v = o;
+        }
+        return v;
+    }
+    int first = __ffs(mask) - 1;
+    T best = __shfl_sync(mask, v, first);
+    unsigned m = mask & (mask - 1u);
+    while (m) {
+        int src = __ffs(m) - 1;
+        T o = __shfl_sync(mask, v, src);
+        if (o < best) best = o;
+        m &= m - 1u;
+    }
+    return best;
+}
+
+template <typename T>
+__device__ __forceinline__ T fitq2_sm7x_reduce_max_sync(unsigned mask, T v) {
+    if (mask == 0xFFFFFFFFu) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            T o = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+            if (o > v) v = o;
+        }
+        return v;
+    }
+    int first = __ffs(mask) - 1;
+    T best = __shfl_sync(mask, v, first);
+    unsigned m = mask & (mask - 1u);
+    while (m) {
+        int src = __ffs(m) - 1;
+        T o = __shfl_sync(mask, v, src);
+        if (o > best) best = o;
+        m &= m - 1u;
+    }
+    return best;
+}
+
+template <typename T>
+__device__ __forceinline__ T fitq2_sm7x_reduce_or_sync(unsigned mask, T v) {
+    if (mask == 0xFFFFFFFFu) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v |= __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        return v;
+    }
+    T acc = (T)0;
+    unsigned m = mask;
+    while (m) {
+        int src = __ffs(m) - 1;
+        acc |= __shfl_sync(mask, v, src);
+        m &= m - 1u;
+    }
+    return acc;
+}
+
+#ifndef __reduce_add_sync
+#define __reduce_add_sync(m, v) fitq2_sm7x_reduce_add_sync((m), (v))
+#endif
+#ifndef __reduce_min_sync
+#define __reduce_min_sync(m, v) fitq2_sm7x_reduce_min_sync((m), (v))
+#endif
+#ifndef __reduce_max_sync
+#define __reduce_max_sync(m, v) fitq2_sm7x_reduce_max_sync((m), (v))
+#endif
+#ifndef __reduce_or_sync
+#define __reduce_or_sync(m, v)  fitq2_sm7x_reduce_or_sync((m), (v))
+#endif
 #endif
 
 __device__ __forceinline__ uint32_t fitq2_lanemask_lt() {

@@ -339,7 +339,7 @@ class RHT:
 
 
 def _cuda_fwht_fp64(device):
-    """Return the compiled CUDA exact-FP64 FWHT op on sm_80+ when enabled, else None."""
+    """Return the compiled CUDA exact-FP64 FWHT op on sm_70/sm_75/sm_80+ when enabled, else None."""
     import os
     if os.environ.get("FITQ_FWHT_FP64", "1").strip().lower() in ("0", "off", "false"):
         return None

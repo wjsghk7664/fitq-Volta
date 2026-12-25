@@ -57,18 +57,18 @@ namespace {
 #define V16_SYNCWARP() FITQ2_SYNCWARP()
 
 constexpr int NT_FB = FITQ2_NT_FB;     // Fallback kernel block size
-constexpr int MAX_K = FITQ2_MAX_K;
+[[maybe_unused]] constexpr int MAX_K = FITQ2_MAX_K;
 constexpr int MAX_CAND = FITQ2_MAX_CAND;
-constexpr int MAX_NSTEPS = FITQ2_MAX_NSTEPS;
+[[maybe_unused]] constexpr int MAX_NSTEPS = FITQ2_MAX_NSTEPS;
 constexpr int NBIN_SEL = FITQ2_NBIN_SEL;
 constexpr int NP = 16;
 constexpr int BUF_UNIQ = 4096;
 constexpr int HT_N_MAX = 2048;         // Max hash table size across modes (LIN=2048, TERN=1024)
-constexpr int Q_PER_WARP = 96;
+[[maybe_unused]] constexpr int Q_PER_WARP = 96;
 constexpr float X_LIMIT = FITQ2_X_LIMIT;
 
 // Exact mod-2^32 modular inverses of frozen D_K0 (used by V=16 pre-eval screen).
-__device__ __constant__ uint32_t D_K0_INV[4] = {0x9CC0B75Bu, 0x7CE1C733u, 0x41651DA5u, 0x69A08B8Bu};
+[[maybe_unused]] __device__ __constant__ uint32_t D_K0_INV[4] = {0x9CC0B75Bu, 0x7CE1C733u, 0x41651DA5u, 0x69A08B8Bu};
 
 #ifdef V16_PROF_PHASES
 // [0]=prepare, [1]=predict_T, [2]=setup_screen, [3]=eval_hits, [4]=truncate,
@@ -2866,7 +2866,8 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
     const V16_GRID_CONST V16FastIO io,
     int all_fallback,
     int max_trans,
-    int64_t fb_words_per_blk
+    int64_t fb_words_per_blk,
+    int fb_use_ext_cand
 ) {
     const int tid = threadIdx.x;
     const int n_retry = all_fallback ? (io.B * io.n_starts) : io.retry_cnt[0];
@@ -2878,13 +2879,12 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
     uint32_t* g_tag  = base; base += (size_t)max_trans;
     uint32_t* gl     = base; base += (size_t)io.nsteps * (size_t)io.K;
     uint16_t* gp     = reinterpret_cast<uint16_t*>(base);
-#ifdef __HIP_PLATFORM_AMD__
-    base += (size_t)(((size_t)io.nsteps * (size_t)io.K + 1u) / 2u);
-    if ((reinterpret_cast<uintptr_t>(base) & 7u) != 0u) ++base;
-    uint64_t* const fb_cand64 = reinterpret_cast<uint64_t*>(base);
-#else
-    uint64_t* const fb_cand64 = nullptr;
-#endif
+    uint64_t* fb_cand64 = nullptr;
+    if (fb_use_ext_cand != 0) {
+        base += (size_t)(((size_t)io.nsteps * (size_t)io.K + 1u) / 2u);
+        if ((reinterpret_cast<uintptr_t>(base) & 7u) != 0u) ++base;
+        fb_cand64 = reinterpret_cast<uint64_t*>(base);
+    }
 
     __shared__ uint32_t sh_ov;
     const int n_vals = io.nsteps * 16;
@@ -2938,13 +2938,8 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
 
 // --- Host Workspace & Dispatch ---
 
-size_t fb_smem_bytes() {
-#ifdef __HIP_PLATFORM_AMD__
-    return fitq2_exact_smem_bytes(16 * 16, /*cand_in_smem=*/false);
-#else
-    return fitq2_exact_smem_bytes(16 * 16, /*cand_in_smem=*/true);
-#endif
-}
+constexpr size_t FB_SMEM_IN_SMEM  = fitq2_exact_smem_bytes(16 * 16, /*cand_in_smem=*/true);
+constexpr size_t FB_SMEM_EXT_CAND = fitq2_exact_smem_bytes(16 * 16, /*cand_in_smem=*/false);
 
 struct V16Workspace {
     at::Tensor pool;
@@ -2961,6 +2956,7 @@ std::mutex g_v16_mu;
 std::map<std::pair<int, uintptr_t>, V16Workspace> g_v16_ws;
 std::map<int, int> g_v16_sm_count;
 std::map<int, bool> g_v16_fb_configured;
+std::map<int, bool> g_v16_fb_use_ext;
 std::map<std::pair<int, const void*>, int> g_v16_blks_per_sm;
 
 int get_v16_blks_per_sm(int dev, const void* kptr, int nt, int smem_bytes, int fallback_blks) {
@@ -2995,7 +2991,7 @@ int get_sm_count_and_init(int dev) {
     TORCH_CHECK(hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
     int sm_cnt = 0;
     TORCH_CHECK(hipDeviceGetAttribute(&sm_cnt, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess);
-    size_t need_smem = fb_smem_bytes();
+    size_t need_smem = FB_SMEM_EXT_CAND;
     need_smem = std::max<size_t>(need_smem, (size_t)LayV16<2048, false, 256>::total);
     need_smem = std::max<size_t>(need_smem, (size_t)LayV16<2048, false, 512>::total);
     need_smem = std::max<size_t>(need_smem, (size_t)LayV16<512, true, 256>::total);
@@ -3004,13 +3000,21 @@ int get_sm_count_and_init(int dev) {
                 "fitq2_v16_fused: required dynamic shared memory (", need_smem,
                 " B) exceeds ROCm device ", dev, " LDS limit (", max_smem, " B)");
     g_v16_sm_count[dev] = sm_cnt;
+    g_v16_fb_use_ext[dev] = true;
     g_v16_fb_configured[dev] = true;
     return sm_cnt;
 #else
     cudaDeviceProp prop{};
     C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
     g_v16_sm_count[dev] = prop.multiProcessorCount;
-    const size_t fb_sz = fb_smem_bytes();
+    const size_t max_smem = (prop.sharedMemPerBlockOptin > 0)
+        ? (size_t)prop.sharedMemPerBlockOptin
+        : (size_t)prop.sharedMemPerBlock;
+    const bool use_ext = (max_smem < FB_SMEM_IN_SMEM);
+    const size_t fb_sz = use_ext ? FB_SMEM_EXT_CAND : FB_SMEM_IN_SMEM;
+    TORCH_CHECK(max_smem >= fb_sz,
+                "fitq2_v16_fused: fallback dynamic shared memory (", fb_sz,
+                " B) exceeds CUDA device ", dev, " limit (", max_smem, " B)");
     cudaError_t err = cudaFuncSetAttribute(
         fitq2_v16_fallback_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3028,6 +3032,7 @@ int get_sm_count_and_init(int dev) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 512, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 512, 2>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
     }
+    g_v16_fb_use_ext[dev] = use_ext;
     g_v16_fb_configured[dev] = true;
     return prop.multiProcessorCount;
 #endif
@@ -3145,11 +3150,15 @@ void encode_tiles_core(
 #endif
 
     const int64_t max_trans = K * (1LL << kS_c);
-#ifdef __HIP_PLATFORM_AMD__
-    const int64_t fb_words_per_blk = 2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 4 * MAX_CAND + 32;
-#else
-    const int64_t fb_words_per_blk = 2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 16;
-#endif
+    bool fb_use_ext = false;
+    {
+        std::lock_guard<std::mutex> lk(g_v16_mu);
+        fb_use_ext = g_v16_fb_use_ext[dev];
+    }
+    const size_t fb_smem = fb_use_ext ? FB_SMEM_EXT_CAND : FB_SMEM_IN_SMEM;
+    const int64_t fb_words_per_blk = fb_use_ext
+        ? (2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 4 * MAX_CAND + 32)
+        : (2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 16);
     const int fb_grid = (int)std::min<int64_t>(n_tasks, use_fast ? 4 : std::min<int64_t>(n_sms, 32));
     const int64_t pool_words = std::max<int64_t>(
         use_fast ? ((int64_t)grid_fast * fast_words_per_blk) : 0,
@@ -3211,8 +3220,8 @@ void encode_tiles_core(
     }
 
     fitq2_v16_fallback_kernel
-        <<<fb_grid, NT_FB, fb_smem_bytes(), stream>>>(
-            cfg, io, use_fast ? 0 : 1, (int)max_trans, fb_words_per_blk
+        <<<fb_grid, NT_FB, fb_smem, stream>>>(
+            cfg, io, use_fast ? 0 : 1, (int)max_trans, fb_words_per_blk, fb_use_ext ? 1 : 0
         );
 
     if (n_starts > 1) {

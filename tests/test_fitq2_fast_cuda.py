@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FITQ 2.0 NVIDIA CUDA sm_80+ fast-path dispatch and bitwise parity with reference encoders."""
+"""FITQ 2.0 NVIDIA CUDA sm_70/sm_75/sm_80+ fast-path dispatch and bitwise parity with reference encoders."""
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -10,14 +10,14 @@ from fitq.convert.runtime import build
 from fitq.format.codes import CODES_20, CodeChoice
 
 
-@pytest.mark.parametrize("arch", [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
+@pytest.mark.parametrize("arch", [(6, 1), (7, 0), (7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
 def test_cuda_fast_ops_dispatch_sm80_plus(monkeypatch, arch):
     device = torch.device("cuda:1")
     monkeypatch.setattr(build, "is_hip", lambda: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: arch if dev == device else (8, 0))
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
     monkeypatch.setattr(build, "load", lambda name: name)
-    expected = "fitq2_fast_cuda" if arch[0] >= 8 else None
+    expected = "fitq2_fast_cuda" if build.is_supported_arch(arch) else None
     assert build.cuda_fast_ops(device) == expected
     assert build.cuda_fast_ops(torch.device("cpu")) is None
     monkeypatch.setattr(build, "is_hip", lambda: True)
@@ -26,7 +26,7 @@ def test_cuda_fast_ops_dispatch_sm80_plus(monkeypatch, arch):
 
 requires_nvidia_sm80 = pytest.mark.skipif(
     not torch.cuda.is_available() or build.is_hip() or not build.is_supported_arch(torch.cuda.get_device_capability()),
-    reason="NVIDIA CUDA sm_80+ required",
+    reason="NVIDIA CUDA sm_70/sm_75/sm_80+ required",
 )
 
 

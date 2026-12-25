@@ -58,7 +58,7 @@ from fitq.budget.probe_math import (
 from fitq.budget.sens_io import AutoSensitivityError
 from fitq.budget.shard_split import resolve_shards_here, run_identity, shard_lengths
 from fitq.budget.shard_split import shard_whole_batch_positions as _shard_whole_batch_positions
-from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
+from fitq.convert.runtime.compat import default_compute_dtype, restore_fp32_state, save_fp32_state, set_ieee_fp32
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.streamio import _read_threads
 from fitq.text.kl_mask import summarize_kl_mask
@@ -1062,7 +1062,7 @@ def run_fisher_sensitivity(
     dev = torch.device(device)
     if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
         dev = torch.device("cuda", torch.cuda.current_device())
-    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    dtype = default_compute_dtype(dev) if dev.type == "cuda" else torch.float32
 
     from fitq.budget.sens_fast import align_chunk_and_fwd_bs, choose_fisher_bwd_bs, choose_fisher_shard_block
 
@@ -1152,7 +1152,7 @@ def run_fisher_sensitivity(
             if is_moe and sh_here > 1 and str(eff_offload_experts) != "never" and hasattr(arch, "configure_shared_experts"):
                 from fitq.convert.shared_experts import SharedExpertPrepopulator, attach_peer_shared_experts
 
-                est_layer_b = int(max(1, max_layer_bf16_b) * (1 if dtype == torch.bfloat16 else 2))
+                est_layer_b = int(max(1, max_layer_bf16_b) * (1 if dtype in (torch.bfloat16, torch.float16) else 2))
                 shared_expert_store = attach_peer_shared_experts(
                     arch,
                     Path(shared_expert_root) if shared_expert_root is not None else out_path.parent,
@@ -1205,7 +1205,7 @@ def run_fisher_sensitivity(
             carry_w = int(probe_h.shape[-1])
             saved_w = int(arch.history_out(probe_h).shape[-1]) if compact_history else carry_w
             del probe_h
-            elem_b = 2 if dtype == torch.bfloat16 else 4
+            elem_b = 2 if dtype in (torch.bfloat16, torch.float16) else 4
             hw_bwd_bs = choose_fisher_bwd_bs(
                 dev=dev, S=S, huge_layer_vram=huge_layer_vram, carry_w=carry_w,
                 max_layer_bytes=max_layer_bf16_b, sh_num=sh_here,

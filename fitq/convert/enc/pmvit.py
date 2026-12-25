@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
 from fitq.convert.enc import metal as _metal
-from fitq.convert.runtime.build import load
+from fitq.convert.runtime.build import is_hip, load
 from fitq.convert.runtime.compat import max_smem_optin
 
 if TYPE_CHECKING:
@@ -30,6 +30,8 @@ END_RULES = ("constrained",)
 KERNELS = ("auto", "generic")
 # Dynamic shared memory required by the reference FITQ 2.0 encoder (fitq2_viterbi.cu::smem_bytes()).
 FITQ2_REF_SMEM_BYTES = 93248
+# Dynamic shared memory of fitq2_viterbi.cu when using global candidate-scratch fallback (Turing sm_75 64 KiB SMEM).
+FITQ2_REF_EXT_SMEM_BYTES = 27712
 # Upper bound on dynamic shared memory used by compact fused FITQ 2.0 encoders (<= 48 KiB, fits ROCm 64 KiB LDS).
 FITQ2_FUSED_MAX_SMEM_BYTES = 49152
 TRUNC_RERUN_MODES = ("off",)
@@ -72,13 +74,19 @@ def _load_enc(name: str, dev: torch.device | None = None):
 
 
 def _check_fitq2_ref_smem(dev: torch.device | int | None, code_name: str = "fitq2_enc") -> None:
-    """Hard-refuse launching fitq2_viterbi.cu (93,248 B dynamic SMEM) if the device limit is too small."""
+    """Hard-refuse launching fitq2_viterbi.cu if the device SMEM limit is too small.
+
+    On AMD ROCm/HIP the reference kernel requires the full 93,248 B in-SMEM layout; on NVIDIA CUDA,
+    fitq2_viterbi.cu automatically switches to its global candidate-scratch layout (27,712 B SMEM) on
+    64 KiB devices such as Turing (sm_75) while keeping 93,248 B in-SMEM on Volta (sm_70) and Ampere+.
+    """
     limit = max_smem_optin(dev)
-    if limit < FITQ2_REF_SMEM_BYTES:
+    need = FITQ2_REF_SMEM_BYTES if is_hip() else FITQ2_REF_EXT_SMEM_BYTES
+    if limit < need:
         raise RuntimeError(
-            f"{code_name}: reference FITQ 2.0 encoder (fitq2_enc) requires {FITQ2_REF_SMEM_BYTES} B "
+            f"{code_name}: reference FITQ 2.0 encoder (fitq2_enc) requires {need} B "
             f"dynamic shared memory, exceeding device limit ({limit} B); use the compact fused encoder "
-            f"(kernel='auto', <= {FITQ2_FUSED_MAX_SMEM_BYTES} B SMEM) or a GPU with >= {FITQ2_REF_SMEM_BYTES} B "
+            f"(kernel='auto', <= {FITQ2_FUSED_MAX_SMEM_BYTES} B SMEM) or a GPU with >= {need} B "
             f"shared memory per block"
         )
 
@@ -584,7 +592,8 @@ class PMCode:
         if res is not None:
             return res
         ok = self.kernel_plan() != self._reference().kernel_plan()
-        if ok and device.type == "cuda" and max_smem_optin(device) < FITQ2_REF_SMEM_BYTES:
+        ref_need = FITQ2_REF_SMEM_BYTES if is_hip() else FITQ2_REF_EXT_SMEM_BYTES
+        if ok and device.type == "cuda" and max_smem_optin(device) < ref_need:
             ok = False
         cache[key] = ok
         return ok

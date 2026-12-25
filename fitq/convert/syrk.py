@@ -347,6 +347,9 @@ def _use_triton_for(X: torch.Tensor, mode: str) -> bool:
     # mode == "auto": only dispatch where lower-triangle Triton SYRK measurably beats cuBLAS
     if not _TRITON_OK or X.shape[0] < 64:
         return False
+    from fitq.convert.runtime.compat import supports_triton_cuda
+    if not supports_triton_cuda(X.device):
+        return False
     N, D = X.shape
     if X.dtype == torch.float32:
         # Empirically on sm_80, cuBLAS beats Triton for small-N FP32 (especially D=512, N<2048);

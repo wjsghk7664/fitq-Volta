@@ -290,7 +290,8 @@ def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
     if n == 0:
         return torch.empty((0,), dtype=t.dtype, device=t.device)
     tc = t.detach().contiguous()
-    if tc.is_cuda and _TRITON_OK and n >= 64 and tc.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
+    from fitq.convert.runtime.compat import supports_triton_cuda
+    if tc.is_cuda and _TRITON_OK and supports_triton_cuda(tc.device) and n >= 64 and tc.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
         out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
         blk = 256 if n <= 512 else 1024
         with torch.cuda.device(tc.device):
@@ -322,7 +323,8 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
     if ni == 0:
         return torch.empty((0, 0), dtype=packed.dtype, device=dst_dev)
     p = packed.detach().to(device=dst_dev, non_blocking=(dst_dev.type == "cuda")).contiguous()
-    if p.is_cuda and _TRITON_OK and ni >= 64 and p.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
+    from fitq.convert.runtime.compat import supports_triton_cuda
+    if p.is_cuda and _TRITON_OK and supports_triton_cuda(dst_dev) and ni >= 64 and p.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
         out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
         tile = 32
         nt = (ni + tile - 1) // tile
@@ -357,6 +359,9 @@ def _triton_syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, *, cast_f32: bo
     """In-place ``acc [D, D] fp32 += X^T @ X`` via lower-triangle Triton kernel (sm_86 <= 64 KiB SMEM, 0 temp matrix)."""
     if not (_TRITON_OK and X.is_cuda and acc.is_cuda and acc.device == X.device and acc.dtype == torch.float32 and X.ndim == 2):
         return False
+    from fitq.convert.runtime.compat import supports_triton_cuda
+    if not supports_triton_cuda(X.device):
+        return False
     if X.dtype not in (torch.bfloat16, torch.float32):
         return False
     N, D = int(X.shape[0]), int(X.shape[1])
@@ -389,8 +394,52 @@ def _triton_syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, *, cast_f32: bo
     return True
 
 
+_FP16_SAFE_MAX = 60000.0
+
+
+def _sm7x_half_ok(X: torch.Tensor) -> bool:
+    if not X.is_cuda:
+        return False
+    from fitq.convert.runtime.compat import is_volta_or_turing_cuda
+    if not is_volta_or_turing_cuda(X.device):
+        return False
+    if X.dtype == torch.float16:
+        return bool(torch.isfinite(X).all())
+    if X.numel() == 0:
+        return True
+    return bool(torch.isfinite(X).all()) and float(X.detach().abs().max().item()) <= _FP16_SAFE_MAX
+
+
+def hilo_split(X: torch.Tensor, sums: str):
+    """Split ``X`` into ``(hi, lo)`` low-precision halves (FP16 on sm_70/sm_75, BF16 on sm_80+)."""
+    from fitq.convert.runtime.compat import is_volta_or_turing_cuda
+    if X.is_cuda and is_volta_or_turing_cuda(X.device):
+        if _sm7x_half_ok(X):
+            if X.dtype == torch.float16:
+                return X, None
+            hi = X.to(torch.float16)
+            return (hi, None) if sums == "bf16" else (hi, (X.float() - hi.float()).to(torch.float16))
+        return None, None
+    if X.dtype == torch.bfloat16:
+        return X, None
+    hi = X.to(torch.bfloat16)
+    return (hi, None) if sums == "bf16" else (hi, (X.float() - hi.float()).to(torch.bfloat16))
+
+
+def mm32_fast(a: torch.Tensor, b: torch.Tensor, sums: str) -> torch.Tensor:
+    """FP32-accumulated matmul under ``sums`` (FP16 TC on sm_70/sm_75 with safe fallback, BF16 TC on sm_80+)."""
+    if sums == "ieee" or not (a.is_cuda and b.is_cuda):
+        return a.float() @ b.float()
+    from fitq.convert.runtime.compat import is_volta_or_turing_cuda, mm_f32
+    if is_volta_or_turing_cuda(a.device):
+        if _sm7x_half_ok(a) and _sm7x_half_ok(b):
+            return mm_f32(a.to(torch.float16), b.to(torch.float16))
+        return a.float() @ b.float()
+    return mm_f32(a.to(torch.bfloat16), b.to(torch.bfloat16))
+
+
 def syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
-    """Fast ``acc [m, m] fp32 += X^T @ X`` (IEEE FP32 FMA for ``ieee``; BF16 TC for ``bf16``/``bf16_comp``)."""
+    """Fast ``acc [m, m] fp32 += X^T @ X`` (IEEE FP32 FMA for ``ieee``; BF16/FP16 TC for ``bf16``/``split``)."""
     if X.shape[0] == 0:
         return
     if sums == "ieee" or not X.is_cuda:
@@ -406,6 +455,23 @@ def syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
         Xf = X.float()
         acc.addmm_(Xf.T, Xf)
         return
+    from fitq.convert.runtime.compat import is_volta_or_turing_cuda, mm_f32
+    if is_volta_or_turing_cuda(X.device):
+        if _sm7x_half_ok(X):
+            if X.dtype == torch.float16:
+                hi, lo = X, None
+            else:
+                hi = X.to(torch.float16)
+                lo = None if sums == "bf16" else (X.float() - hi.float()).to(torch.float16)
+            acc.add_(mm_f32(hi.T, hi))
+            if lo is not None:
+                c = mm_f32(hi.T, lo)
+                acc.add_(c)
+                acc.add_(c.T)
+            return
+        Xf = X if X.dtype == torch.float32 else X.float()
+        acc.addmm_(Xf.T, Xf)
+        return
     if X.dtype == torch.bfloat16:
         hi, lo = X, None
     else:
@@ -415,7 +481,6 @@ def syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
         from fitq.convert.syrk import syrk_gram
         acc.add_(syrk_gram(hi, psd_tol=None))
     if lo is not None:
-        from fitq.convert.runtime.compat import mm_f32
         c = mm_f32(hi.T, lo)
         acc.add_(c)
         acc.add_(c.T)
@@ -433,11 +498,13 @@ def gather_seq_sum(
     D = int(y.shape[-1])
     if T == 0 or K == 0:
         return torch.zeros((T, D), dtype=out_dtype, device=y.device)
+    from fitq.convert.runtime.compat import supports_triton_cuda
     if (
         _TRITON_OK
         and y.is_cuda
         and pos.is_cuda
         and y.device == pos.device
+        and supports_triton_cuda(y.device)
         and y.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and out_dtype in (torch.bfloat16, torch.float16, torch.float32)
         and 1 <= K <= 16

@@ -28,6 +28,8 @@ else:
 # Architecture-aware opt-in SMEM per block (bytes) for PyTorch < 2.7 where
 # DeviceProperties.shared_memory_per_block_optin is unavailable.
 _OPTIN_SMEM_BY_CC: dict[tuple[int, int], int] = {
+    (7, 0): 98304,    # Tesla V100 / Volta (96 KiB opt-in SMEM)
+    (7, 5): 65536,    # RTX 20xx / T4 / RTX 6000 / Turing (64 KiB opt-in SMEM)
     (8, 0): 167936,   # A100 / CMP 170HX (164 KiB; opt-in 166,912..167,936 B)
     (8, 6): 101376,   # RTX 3090 / GA102 (99 KiB)
     (8, 7): 167936,   # Orin (164 KiB)
@@ -194,6 +196,302 @@ def restore_fp32_state(saved: dict[str, object]) -> None:
         torch.backends.cudnn.allow_tf32 = bool(saved["cudnn"])
 
 
+# FITQ_SM7X_FP16_COMPAT
+import ctypes as _ctypes
+import glob as _glob
+import threading as _threading
+
+_CUBLAS_LIB = None
+_CUBLAS_LOAD_TRIED = False
+_CUBLAS_HANDLES: dict[int, _ctypes.c_void_p] = {}
+_CUBLAS_LOCKS: dict[int, _threading.Lock] = {}
+_CUBLAS_INIT_LOCK = _threading.Lock()
+
+# cuBLAS constants (CUDA 11/12/13 ABI)
+_CUDA_R_32F = 0
+_CUDA_R_16F = 2
+_CUBLAS_OP_N = 0
+_CUBLAS_OP_T = 1
+_CUBLAS_COMPUTE_32F = 68
+_CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
+
+
+def _cuda_device_cc(device=None) -> tuple[int, int] | None:
+    """Return NVIDIA CUDA ``(major, minor)`` for ``device``, or ``None`` for CPU / MPS / HIP / unavailable."""
+    if getattr(torch.version, "hip", None):
+        return None
+    try:
+        if device is None:
+            if not torch.cuda.is_available():
+                return None
+            dev = torch.cuda.current_device()
+        elif isinstance(device, int):
+            dev = device
+        else:
+            d = torch.device(device)
+            if d.type != "cuda":
+                return None
+            if d.index is None:
+                if not torch.cuda.is_available():
+                    return None
+                dev = torch.cuda.current_device()
+            else:
+                dev = d
+        cc = torch.cuda.get_device_capability(dev)
+        return (int(cc[0]), int(cc[1]))
+    except Exception:
+        return None
+
+
+def is_volta_cuda(device=None) -> bool:
+    """Return True when ``device`` resolves to an NVIDIA Volta (sm_70) CUDA GPU."""
+    return _cuda_device_cc(device) == (7, 0)
+
+
+def is_turing_cuda(device=None) -> bool:
+    """Return True when ``device`` resolves to an NVIDIA Turing (sm_75) CUDA GPU."""
+    return _cuda_device_cc(device) == (7, 5)
+
+
+def is_volta_or_turing_cuda(device=None) -> bool:
+    """Return True when ``device`` resolves to an NVIDIA Volta (sm_70) or Turing (sm_75) CUDA GPU."""
+    return _cuda_device_cc(device) in ((7, 0), (7, 5))
+
+
+def supports_triton_cuda(device=None) -> bool:
+    """Return True when device supports FITQ's Triton kernels (AMD ROCm/HIP or NVIDIA sm_80+)."""
+    if getattr(torch.version, "hip", None):
+        return True
+    cc = _cuda_device_cc(device)
+    return cc is not None and cc[0] >= 8
+
+
+def supports_grouped_mm(device=None) -> bool:
+    """Return True when CUDA device supports PyTorch grouped_mm (NVIDIA sm_80+ only)."""
+    if getattr(torch.version, "hip", None):
+        return False
+    cc = _cuda_device_cc(device)
+    return cc is not None and cc[0] >= 8
+
+
+def default_compute_dtype(device="cuda") -> torch.dtype:
+    """Select default model forward/capture compute dtype.
+
+    Respects ``FITQ_COMPUTE_DTYPE`` (``auto`` | ``bf16`` | ``fp16`` | ``fp32``).
+    In ``auto`` mode:
+      - Ampere+ (``sm_80+``), ROCm, and CPU keep upstream ``torch.bfloat16`` unchanged.
+      - Volta (``sm_70``) and Turing (``sm_75``) lack BF16 Tensor Cores and default to ``torch.float16``
+        so forward, capture, sensitivity, and H_out run on native HMMA FP16 Tensor Cores.
+    """
+    override = os.environ.get("FITQ_COMPUTE_DTYPE", "auto").strip().lower()
+    if override in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if override in ("fp16", "float16", "half"):
+        return torch.float16
+    if override in ("fp32", "float32", "float"):
+        return torch.float32
+    if is_volta_or_turing_cuda(device):
+        return torch.float16
+    return torch.bfloat16
+
+
+def _get_cublas_lib():
+    global _CUBLAS_LIB, _CUBLAS_LOAD_TRIED
+    if _CUBLAS_LOAD_TRIED:
+        return _CUBLAS_LIB
+    with _CUBLAS_INIT_LOCK:
+        if _CUBLAS_LOAD_TRIED:
+            return _CUBLAS_LIB
+        _CUBLAS_LOAD_TRIED = True
+        candidates: list[str] = []
+        torch_root = os.path.dirname(torch.__file__)
+        for pat in (
+            os.path.join(torch_root, "..", "nvidia", "cublas", "lib", "libcublas.so.12*"),
+            os.path.join(torch_root, "..", "nvidia", "cublas", "lib", "libcublas.so*"),
+            os.path.join(torch_root, "lib", "libcublas.so*"),
+        ):
+            candidates.extend(sorted(_glob.glob(pat)))
+        candidates.extend(["libcublas.so.12", "libcublas.so.11", "libcublas.so"])
+        for path in candidates:
+            try:
+                lib = _ctypes.CDLL(path)
+                if hasattr(lib, "cublasGemmEx") and hasattr(lib, "cublasGemmStridedBatchedEx"):
+                    _CUBLAS_LIB = lib
+                    break
+            except OSError:
+                continue
+        return _CUBLAS_LIB
+
+
+def _get_cublas_handle_and_lock(dev_index: int):
+    lib = _get_cublas_lib()
+    if lib is None:
+        return None, None, None
+    h = _CUBLAS_HANDLES.get(dev_index)
+    lk = _CUBLAS_LOCKS.get(dev_index)
+    if h is not None and lk is not None:
+        return lib, h, lk
+    with _CUBLAS_INIT_LOCK:
+        h = _CUBLAS_HANDLES.get(dev_index)
+        lk = _CUBLAS_LOCKS.get(dev_index)
+        if h is not None and lk is not None:
+            return lib, h, lk
+        prev = torch.cuda.current_device()
+        try:
+            torch.cuda.set_device(dev_index)
+            handle = _ctypes.c_void_p()
+            if lib.cublasCreate_v2(_ctypes.byref(handle)) != 0:
+                return None, None, None
+            lk = _threading.Lock()
+            _CUBLAS_HANDLES[dev_index] = handle
+            _CUBLAS_LOCKS[dev_index] = lk
+            return lib, handle, lk
+        finally:
+            torch.cuda.set_device(prev)
+
+
+def _prepare_2d_colmajor(t: torch.Tensor) -> tuple[torch.Tensor, int, int]:
+    """Return ``(tensor_ref, cublas_op, ld)`` so col-major ``op(tensor_ref)`` equals ``t^T``."""
+    rows, cols = int(t.shape[0]), int(t.shape[1])
+    s0, s1 = int(t.stride(0)), int(t.stride(1))
+    if s1 == 1 and s0 >= max(1, cols):
+        return t, _CUBLAS_OP_N, s0
+    if s0 == 1 and s1 >= max(1, rows):
+        return t, _CUBLAS_OP_T, s1
+    tc = t.contiguous()
+    return tc, _CUBLAS_OP_N, int(tc.stride(0))
+
+
+def _cublas_fp16_mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
+    """Compute ``a @ b`` (CUDA FP16 x FP16 -> FP32) via cuBLAS HMMA Tensor Cores on PyTorch < 2.8."""
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
+        return None
+    m, k = int(a.shape[0]), int(a.shape[1])
+    n = int(b.shape[1])
+    if m == 0 or n == 0 or k == 0:
+        return torch.zeros((m, n), device=a.device, dtype=torch.float32)
+    dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    lib, handle, lk = _get_cublas_handle_and_lock(dev_idx)
+    if lib is None or handle is None or lk is None:
+        return None
+    a_ref, op_a, lda = _prepare_2d_colmajor(a)
+    b_ref, op_b, ldb = _prepare_2d_colmajor(b)
+    out = torch.empty((m, n), device=a.device, dtype=torch.float32)
+    alpha = _ctypes.c_float(1.0)
+    beta = _ctypes.c_float(0.0)
+    stream_ptr = int(torch.cuda.current_stream(a.device).cuda_stream)
+    with lk:
+        st_s = lib.cublasSetStream_v2(handle, _ctypes.c_void_p(stream_ptr))
+        if st_s != 0:
+            return None
+        st = lib.cublasGemmEx(
+            handle,
+            _ctypes.c_int(op_b),
+            _ctypes.c_int(op_a),
+            _ctypes.c_int(n),
+            _ctypes.c_int(m),
+            _ctypes.c_int(k),
+            _ctypes.byref(alpha),
+            _ctypes.c_void_p(b_ref.data_ptr()),
+            _ctypes.c_int(_CUDA_R_16F),
+            _ctypes.c_int(ldb),
+            _ctypes.c_void_p(a_ref.data_ptr()),
+            _ctypes.c_int(_CUDA_R_16F),
+            _ctypes.c_int(lda),
+            _ctypes.byref(beta),
+            _ctypes.c_void_p(out.data_ptr()),
+            _ctypes.c_int(_CUDA_R_32F),
+            _ctypes.c_int(max(1, n)),
+            _ctypes.c_int(_CUBLAS_COMPUTE_32F),
+            _ctypes.c_int(_CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+        )
+    if st != 0:
+        return None
+    return out
+
+
+def _prepare_3d_colmajor(t: torch.Tensor) -> tuple[torch.Tensor, int, int, int]:
+    """Return ``(tensor_ref, cublas_op, ld, batch_stride)`` for 3D ``[B, R, C]``."""
+    rows, cols = int(t.shape[1]), int(t.shape[2])
+    sb, s1, s2 = int(t.stride(0)), int(t.stride(1)), int(t.stride(2))
+    if s2 == 1 and s1 >= max(1, cols) and sb >= rows * s1:
+        return t, _CUBLAS_OP_N, s1, sb
+    if s1 == 1 and s2 >= max(1, rows) and sb >= cols * s2:
+        return t, _CUBLAS_OP_T, s2, sb
+    tc = t.contiguous()
+    return tc, _CUBLAS_OP_N, int(tc.stride(1)), int(tc.stride(0))
+
+
+def _cublas_fp16_bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
+    """Compute batched ``a @ b`` (CUDA FP16 x FP16 -> FP32) via cuBLAS HMMA Tensor Cores on PyTorch < 2.8."""
+    if a.ndim != 3 or b.ndim != 3 or a.shape[0] != b.shape[0] or a.shape[2] != b.shape[1]:
+        return None
+    batch, m, k = int(a.shape[0]), int(a.shape[1]), int(a.shape[2])
+    n = int(b.shape[2])
+    if batch == 0 or m == 0 or n == 0 or k == 0:
+        return torch.zeros((batch, m, n), device=a.device, dtype=torch.float32)
+    dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    lib, handle, lk = _get_cublas_handle_and_lock(dev_idx)
+    if lib is None or handle is None or lk is None:
+        return None
+    a_ref, op_a, lda, stride_a = _prepare_3d_colmajor(a)
+    b_ref, op_b, ldb, stride_b = _prepare_3d_colmajor(b)
+    out = torch.empty((batch, m, n), device=a.device, dtype=torch.float32)
+    alpha = _ctypes.c_float(1.0)
+    beta = _ctypes.c_float(0.0)
+    stream_ptr = int(torch.cuda.current_stream(a.device).cuda_stream)
+    with lk:
+        st_s = lib.cublasSetStream_v2(handle, _ctypes.c_void_p(stream_ptr))
+        if st_s != 0:
+            return None
+        st = lib.cublasGemmStridedBatchedEx(
+            handle,
+            _ctypes.c_int(op_b),
+            _ctypes.c_int(op_a),
+            _ctypes.c_int(n),
+            _ctypes.c_int(m),
+            _ctypes.c_int(k),
+            _ctypes.byref(alpha),
+            _ctypes.c_void_p(b_ref.data_ptr()),
+            _ctypes.c_int(_CUDA_R_16F),
+            _ctypes.c_int(ldb),
+            _ctypes.c_longlong(stride_b),
+            _ctypes.c_void_p(a_ref.data_ptr()),
+            _ctypes.c_int(_CUDA_R_16F),
+            _ctypes.c_int(lda),
+            _ctypes.c_longlong(stride_a),
+            _ctypes.byref(beta),
+            _ctypes.c_void_p(out.data_ptr()),
+            _ctypes.c_int(_CUDA_R_32F),
+            _ctypes.c_int(max(1, n)),
+            _ctypes.c_longlong(m * n),
+            _ctypes.c_int(batch),
+            _ctypes.c_int(_CUBLAS_COMPUTE_32F),
+            _ctypes.c_int(_CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+        )
+    if st != 0:
+        return None
+    return out
+
+
+def call_causal_mask_fn(fn, **kwargs):
+    """Call transformers 4.x (`input_embeds`, `cache_position`) or 5.x (`inputs_embeds`) mask helpers portably."""
+    import inspect as _inspect
+    params = _inspect.signature(fn).parameters
+    call_kw = dict(kwargs)
+    if "inputs_embeds" in call_kw and "inputs_embeds" not in params and "input_embeds" in params:
+        call_kw["input_embeds"] = call_kw.pop("inputs_embeds")
+    if "cache_position" in params and "cache_position" not in call_kw:
+        emb = call_kw.get("inputs_embeds")
+        if emb is None:
+            emb = call_kw.get("input_embeds")
+        if emb is not None:
+            call_kw["cache_position"] = torch.arange(int(emb.shape[1]), device=emb.device)
+    if not any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        call_kw = {k: v for k, v in call_kw.items() if k in params}
+    return fn(**call_kw)
+
+
 def mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Compute ``a @ b`` with FP32 output.
 
@@ -214,6 +512,10 @@ def mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
                 if "out_dtype" not in str(exc):
                     raise
                 _MM_OUT_DTYPE_OK = False
+        if a.dtype == torch.float16 and not getattr(torch.version, "hip", None):
+            fast = _cublas_fp16_mm_f32(a, b)
+            if fast is not None:
+                return fast
     return torch.mm(a.float(), b.float())
 
 
@@ -237,6 +539,10 @@ def bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
                 if "out_dtype" not in str(exc):
                     raise
                 _BMM_OUT_DTYPE_OK = False
+        if a.dtype == torch.float16 and not getattr(torch.version, "hip", None):
+            fast = _cublas_fp16_bmm_f32(a, b)
+            if fast is not None:
+                return fast
     return torch.bmm(a.float(), b.float())
 
 

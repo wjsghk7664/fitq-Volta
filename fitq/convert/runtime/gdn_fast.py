@@ -717,6 +717,9 @@ def _can_use_fast_chunk_gdn(
         return False
     if not (query.is_cuda and key.is_cuda and value.is_cuda):
         return False
+    from fitq.convert.runtime.compat import supports_triton_cuda
+    if not supports_triton_cuda(query.device):
+        return False
     if chunk_size != 64:
         return False
     if kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None:
@@ -773,9 +776,11 @@ def make_fast_causal_conv1d(fallback_fn):
         **kwargs,
     ):
         act = None if activation is None else str(activation).lower()
+        from fitq.convert.runtime.compat import supports_triton_cuda
         if (
             not fast_gdn_enabled()
             or not hidden_states.is_cuda
+            or not supports_triton_cuda(hidden_states.device)
             or hidden_states.ndim != 3
             or weight.ndim != 2
             or weight.shape[-1] > 8

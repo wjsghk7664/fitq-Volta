@@ -53,9 +53,9 @@ namespace {
 #define V8_GRID_CONST FITQ2_GRID_CONST
 #define V8_SYNCWARP() FITQ2_SYNCWARP()
 
-constexpr int V8_MAX_K = FITQ2_MAX_K;
+[[maybe_unused]] constexpr int V8_MAX_K = FITQ2_MAX_K;
 constexpr int V8_MAX_CAND = FITQ2_MAX_CAND;
-constexpr int V8_MAX_NSTEPS = FITQ2_MAX_NSTEPS;
+[[maybe_unused]] constexpr int V8_MAX_NSTEPS = FITQ2_MAX_NSTEPS;
 constexpr int V8_NBIN_SEL = FITQ2_NBIN_SEL;
 constexpr float V8_X_LIMIT = FITQ2_X_LIMIT;
 
@@ -74,7 +74,7 @@ extern __shared__ __align__(16) unsigned char g_v8_smem[];
 __device__ __forceinline__ uint32_t v8_lanemask_lt() { return fitq2_lanemask_lt(); }
 __device__ __forceinline__ uint32_t v8_smem_off(const void* p) { return fitq2_smem_off(p, g_v8_smem); }
 __device__ __forceinline__ uint4 v8_ld_smem_u4(uint32_t off) { return fitq2_ld_smem_u4(off, g_v8_smem); }
-__device__ __forceinline__ uint2 v8_ld_smem_u2(uint32_t off) { return fitq2_ld_smem_u2(off, g_v8_smem); }
+[[maybe_unused]] __device__ __forceinline__ uint2 v8_ld_smem_u2(uint32_t off) { return fitq2_ld_smem_u2(off, g_v8_smem); }
 __device__ __forceinline__ void v8_st_smem_u32(uint32_t off, uint32_t val) { fitq2_st_smem_u32(off, val, g_v8_smem); }
 __device__ __forceinline__ uint32_t v8_bfind_u32(uint32_t x) { return fitq2_bfind_u32(x); }
 __device__ __forceinline__ bool v8_elect_one() { return fitq2_elect_one(); }
@@ -370,23 +370,23 @@ struct alignas(16) FixedV8 {
 template <int MODE, int KSC, int KM, int NT>
 struct LayV8 {
     static_assert(NT == 128 || NT == 256 || NT == 512, "LayV8 requires NT=128, 256, or 512");
-    static constexpr int NW = NT / 32;
-    static constexpr int LG = 32 - KSC;
-    static constexpr uint32_t MASK_G = (1u << LG) - 1u;
-    static constexpr uint32_t MASK_SYM = (1u << KSC) - 1u;
-    static constexpr int HI_BITS = KSC - 8;
-    static constexpr int NP = 16;
-    static constexpr int P_SHIFT = 10;
-    static constexpr int P_CAP = 1 << P_SHIFT;     // 1024 per partition -> 16384 total (zero overflow)
-    static constexpr int R_DEDUP = (NT == 512) ? 2 : 3;
-    static constexpr int M_MAX = R_DEDUP * NT;     // 1024 (NT=512), 768 (NT=256), or 384 (NT=128)
-    static constexpr int HT_N = (NT >= 256) ? 1536 : ((KM <= 512) ? 768 : 640);
-    static constexpr int BUF_RAW = NP * (1 << P_SHIFT);     // 16384 uint2
-    static constexpr int BUF_UNIQ = BUF_RAW;                // 16384 uint2
-    static constexpr int Q_PER_WARP = 96;
-    static constexpr int CMAX = V8Traits<MODE>::CMAX;
-    static constexpr int NC = V8Traits<MODE>::NC;
-    static constexpr int S_SCALE = V8Traits<MODE>::S_SCALE;
+    [[maybe_unused]] static constexpr int NW = NT / 32;
+    [[maybe_unused]] static constexpr int LG = 32 - KSC;
+    [[maybe_unused]] static constexpr uint32_t MASK_G = (1u << LG) - 1u;
+    [[maybe_unused]] static constexpr uint32_t MASK_SYM = (1u << KSC) - 1u;
+    [[maybe_unused]] static constexpr int HI_BITS = KSC - 8;
+    [[maybe_unused]] static constexpr int NP = 16;
+    [[maybe_unused]] static constexpr int P_SHIFT = 10;
+    [[maybe_unused]] static constexpr int P_CAP = 1 << P_SHIFT;     // 1024 per partition -> 16384 total (zero overflow)
+    [[maybe_unused]] static constexpr int R_DEDUP = (NT == 512) ? 2 : 3;
+    [[maybe_unused]] static constexpr int M_MAX = R_DEDUP * NT;     // 1024 (NT=512), 768 (NT=256), or 384 (NT=128)
+    [[maybe_unused]] static constexpr int HT_N = (NT >= 256) ? 1536 : ((KM <= 512) ? 768 : 640);
+    [[maybe_unused]] static constexpr int BUF_RAW = NP * (1 << P_SHIFT);     // 16384 uint2
+    [[maybe_unused]] static constexpr int BUF_UNIQ = BUF_RAW;                // 16384 uint2
+    [[maybe_unused]] static constexpr int Q_PER_WARP = 96;
+    [[maybe_unused]] static constexpr int CMAX = V8Traits<MODE>::CMAX;
+    [[maybe_unused]] static constexpr int NC = V8Traits<MODE>::NC;
+    [[maybe_unused]] static constexpr int S_SCALE = V8Traits<MODE>::S_SCALE;
     using RoScT = typename V8Traits<MODE>::RoScT;
 
     static constexpr int64_t pool_words_per_blk(int K, int nsteps) {
@@ -469,7 +469,9 @@ static_assert(LayV8<MODE_Q2, 10, 1024, 256>::total <= 24576, "fq1p25 KM=1024 NT=
 static_assert(LayV8<MODE_Q2, 10, 1024, 512>::total <= 24576, "fq1p25 KM=1024 NT=512 must fit 2 CTAs/SM");
 static_assert(LayV8<MODE_Q2, 12, 512, 256>::total <= 24576, "fq1p5 KM=512 NT=256 must fit 4 CTAs/SM");
 static_assert(LayV8<MODE_Q2, 12, 512, 512>::total <= 24576, "fq1p5 KM=512 NT=512 must fit 2 CTAs/SM");
+#if defined(FITQ2_SM12X) || defined(__HIP_PLATFORM_AMD__)
 static_assert(LayV8<MODE_Q2, 12, 1024, 256>::total <= 24576, "fq1p5 KM=1024 NT=256 must fit 4 CTAs/SM");
+#endif
 static_assert(LayV8<MODE_Q2, 12, 1024, 512>::total <= 24576, "fq1p5 KM=1024 NT=512 must fit 2 CTAs/SM");
 
 // ============================================================================
@@ -1879,7 +1881,7 @@ __device__ __noinline__ void dedup_large_step_v8() {
     constexpr int P_SHIFT = L::P_SHIFT;
     constexpr int TOP_SH = L::LG - KSC;
     FixedV8<MODE>* const F = L::F();
-    const int tid = threadIdx.x, lane = tid & 31;
+    const int tid = threadIdx.x;
     const unsigned lt = v8_lanemask_lt();
     const uint2* const bGM = L::bGM();
     const uint2* const buf_raw = F->buf_raw_ptr;
@@ -3392,6 +3394,7 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     int* __restrict__ fb_ctr,
     uint32_t* __restrict__ pool_base,
     int64_t fb_words_per_blk,
+    int fb_use_ext_cand,
     int64_t* __restrict__ states_out,
     int* __restrict__ status_out,
     uint32_t* __restrict__ st_all,
@@ -3411,12 +3414,11 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     uint32_t* const gl     = p; p += (size_t)nsteps * (size_t)K;
     uint16_t* const gp     = reinterpret_cast<uint16_t*>(p);
     p += (((size_t)nsteps * (size_t)K + 1u) >> 1);
-#ifdef __HIP_PLATFORM_AMD__
-    if ((reinterpret_cast<uintptr_t>(p) & 7u) != 0u) ++p;
-    uint64_t* const fb_cand64 = reinterpret_cast<uint64_t*>(p);
-#else
-    uint64_t* const fb_cand64 = nullptr;
-#endif
+    uint64_t* fb_cand64 = nullptr;
+    if (fb_use_ext_cand != 0) {
+        if ((reinterpret_cast<uintptr_t>(p) & 7u) != 0u) ++p;
+        fb_cand64 = reinterpret_cast<uint64_t*>(p);
+    }
 
     __shared__ int s_w;
     __shared__ uint32_t s_ov;
@@ -3477,17 +3479,8 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     }
 }
 
-size_t fb_smem_bytes() {
-#ifdef __HIP_PLATFORM_AMD__
-    return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/false);
-#else
-    return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/true);
-#endif
-}
-
-// ============================================================================
-// Per-(device, stream) Workspace & Kernel Attributes
-// ============================================================================
+constexpr size_t FB_SMEM_IN_SMEM  = fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/true);
+constexpr size_t FB_SMEM_EXT_CAND = fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/false);
 
 struct V8Workspace {
     at::Tensor pool;        // overlaid scratch for both fast kernel and stream-ordered fallback kernel
@@ -3504,6 +3497,8 @@ struct V8Workspace {
 struct DevInfo {
     int sm_count = 0;
     int max_smem = 0;
+    bool fb_use_ext_cand = false;
+    size_t fb_smem = FB_SMEM_IN_SMEM;
     int occ_fq1_1k = 4;
     int occ_fq1_1k_512 = 2;
     int occ_fq1_2k = 4;
@@ -3559,7 +3554,9 @@ DevInfo ensure_dev_info(int dev) {
                     warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
         TORCH_CHECK(hipDeviceGetAttribute(&info.sm_count, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess);
         TORCH_CHECK(hipDeviceGetAttribute(&info.max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
-        size_t need_smem = fb_smem_bytes();
+        info.fb_use_ext_cand = true;
+        info.fb_smem = FB_SMEM_EXT_CAND;
+        size_t need_smem = info.fb_smem;
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_U4_V8, 8, 1024, 256>::total);
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_U4_V8, 8, 1024, 512>::total);
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_U4_V8, 8, 2048, 128>::total);
@@ -3595,8 +3592,14 @@ DevInfo ensure_dev_info(int dev) {
                     dev, ": ", cudaGetErrorString(perr));
         info.sm_count = prop.multiProcessorCount;
         info.max_smem = (int)prop.sharedMemPerBlockOptin;
-        const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688); // 99 KiB GPUs (sm_86/sm_89/sm_120)
-        set_max_smem_and_occ(fitq2_v8_fallback_kernel, FB_NT, fb_smem_bytes(), "fallback", false);
+        if (info.max_smem <= 0) info.max_smem = (int)prop.sharedMemPerBlock;
+        info.fb_use_ext_cand = ((size_t)info.max_smem < FB_SMEM_IN_SMEM);
+        info.fb_smem = info.fb_use_ext_cand ? FB_SMEM_EXT_CAND : FB_SMEM_IN_SMEM;
+        TORCH_CHECK((size_t)info.max_smem >= info.fb_smem,
+                    "fitq2_v8_fused: fallback dynamic shared memory (", info.fb_smem,
+                    " B) exceeds CUDA device ", dev, " limit (", info.max_smem, " B)");
+        const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688); // 64/96/99 KiB GPUs (sm_70/75/86/89/120)
+        set_max_smem_and_occ(fitq2_v8_fallback_kernel, FB_NT, info.fb_smem, "fallback", false);
         info.occ_fq1_1k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, "fq1_1k_256", small_smem_sm);
         info.occ_fq1_1k_512    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total, "fq1_1k_512", false);
         info.occ_fq1_2k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, "fq1_2k",     true);
@@ -3751,11 +3754,9 @@ void encode_tiles_core(
 #endif
         : LayV8<MODE_Q2, 10, 1024, 128>::pool_words_per_blk((int)K, (int)nsteps);
     const int64_t fast_pool_words = fast_ok ? ((int64_t)grid_fast * per_blk_words) : 0LL;
-#ifdef __HIP_PLATFORM_AMD__
-    const int64_t fb_words_per_blk = (2LL * max_trans + nsteps * K + ((nsteps * K + 1LL) >> 1) + 4LL * V8_MAX_CAND + 4LL) & ~1LL;
-#else
-    const int64_t fb_words_per_blk = (2LL * max_trans + nsteps * K + ((nsteps * K + 1LL) >> 1) + 4LL) & ~1LL;
-#endif
+    const int64_t fb_words_per_blk = dinfo.fb_use_ext_cand
+        ? ((2LL * max_trans + nsteps * K + ((nsteps * K + 1LL) >> 1) + 4LL * V8_MAX_CAND + 4LL) & ~1LL)
+        : ((2LL * max_trans + nsteps * K + ((nsteps * K + 1LL) >> 1) + 4LL) & ~1LL);
     const int64_t pool_words = std::max<int64_t>(fast_pool_words, (int64_t)fb_blocks * fb_words_per_blk);
 
     V8Workspace ws_local;
@@ -3866,11 +3867,11 @@ void encode_tiles_core(
         }
     }
 
-    fitq2_v8_fallback_kernel<<<fb_blocks, FB_NT, fb_smem_bytes(), stream>>>(
+    fitq2_v8_fallback_kernel<<<fb_blocks, FB_NT, dinfo.fb_smem, stream>>>(
         x_ptr, (int)B, (int)nsteps, (int)K, n_starts, (int)max_trans,
         rolls[0], rolls[1], rolls[2], rolls[3], cfg,
         fast_ok ? 0 : 1, d_meta + 1, ws_local.retry_idx.data_ptr<int>(), d_meta + 2,
-        d_pool, fb_words_per_blk,
+        d_pool, fb_words_per_blk, dinfo.fb_use_ext_cand ? 1 : 0,
         states_out_ptr, stat_out_ptr,
         d_st_all, d_fi_all, d_mse_all, d_stat_all
     );

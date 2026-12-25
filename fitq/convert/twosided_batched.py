@@ -18,7 +18,7 @@ _ENABLE_TRI_FINISH_BATCHED = True
 
 
 def _cuda_twosided_ops(dev: torch.device):
-    """Return compiled CUDA fused two-sided wavefront ops on sm_80+ when enabled, else None."""
+    """Return compiled CUDA fused two-sided wavefront ops on sm_70/sm_75/sm_80+ when enabled, else None."""
     if dev.type != "cuda":
         return None
     if os.environ.get("FITQ_TWOSIDED_FUSED_CUDA", "1").strip().lower() in ("0", "off", "false"):

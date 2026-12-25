@@ -105,10 +105,12 @@ def _is_unmodified_quantize(q, expected_cls_fn) -> bool:
 
 
 def can_use_plain_triton(W: torch.Tensor, q, lazy: int) -> bool:
-    """True when ``ldlq`` can execute ``Plain8Quantizer`` via Triton."""
-    if not (_ENABLE_PLAIN_TRITON and _HAS_TRITON and W.is_cuda and W.dim() == 2):
+    """True when ``ldlq`` can execute ``Plain8Quantizer`` via ``fitq2_fast_cuda`` or Triton."""
+    if not (_ENABLE_PLAIN_TRITON and W.is_cuda and W.dim() == 2):
         return False
     from fitq.convert.quantizers import Plain8Quantizer
+    from fitq.convert.runtime import build as cuda_build
+    from fitq.convert.runtime.compat import supports_triton_cuda
 
     if not isinstance(q, Plain8Quantizer):
         return False
@@ -117,7 +119,20 @@ def can_use_plain_triton(W: torch.Tensor, q, lazy: int) -> bool:
     n_in = int(W.shape[1])
     if n_in <= 0 or q.group_cols(n_in) != n_in:
         return False
-    return 1 <= int(lazy) <= 128
+    if not (1 <= int(lazy) <= 128):
+        return False
+    if _HAS_TRITON and supports_triton_cuda(W.device):
+        return True
+    # Volta (sm_70) and Turing (sm_75) execute standard fp32-scale Plain8 via native fitq2_fast_cuda (zero Triton).
+    return (
+        not cuda_build.is_hip()
+        and cuda_build.is_supported_arch(torch.cuda.get_device_capability(W.device))
+        and type(q) is Plain8Quantizer
+        and bool(q.fp32_scales)
+        and int(q.minq) == 1
+        and int(q.maxq) == 255
+        and W.is_contiguous()
+    )
 
 
 def ldlq_plain_triton(

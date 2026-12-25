@@ -52,6 +52,7 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
     uint32_t* __restrict__ g_tag_all,     // [B * max_trans]
     uint32_t* __restrict__ gl_all,        // [B * nsteps * K]
     uint16_t* __restrict__ gp_all,        // [B * nsteps * K]
+    uint64_t* __restrict__ ext_cand_all,  // [B * 2 * FITQ2_MAX_CAND] (nullable; used on 64 KiB SMEM GPUs e.g. sm_75)
     uint32_t* __restrict__ states_out,    // [B * nsteps] (rotated order for pass 1; unrolled canonical for pass 2)
     uint32_t* __restrict__ fine_out,      // [B * nsteps] (unrolled canonical for pass 2; nullable for pass 1)
     uint32_t* __restrict__ overlap_out,   // [B] (nullable; midpoint group when pass 1)
@@ -73,6 +74,7 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
     uint32_t* g_tag  = g_tag_all  + (size_t)b * max_trans;
     uint32_t* gl     = gl_all     + (size_t)b * nsteps * K;
     uint16_t* gp     = gp_all     + (size_t)b * nsteps * K;
+    uint64_t* ext_c  = ext_cand_all ? (ext_cand_all + (size_t)b * (size_t)(2 * FITQ2_MAX_CAND)) : nullptr;
     const float* xb  = X          + (size_t)b * (size_t)nsteps * (size_t)cfg.V;
 
     const uint32_t g0 = start_g ? start_g[b] : 0u;
@@ -81,7 +83,7 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
 
     const int stat = fitq2_exact_viterbi_pass<8 * 256, 0, 0, NT>(
         xb, g0, has_end, ge, nsteps, K, roll_steps, cfg,
-        g_cost, g_tag, gl, gp, smem64, nullptr,
+        g_cost, g_tag, gl, gp, smem64, ext_c,
         /*check_finite=*/true, unroll_output, /*unroll_only_if_ok=*/false,
         /*packed_out=*/nullptr,
         states_out ? (states_out + (size_t)b * nsteps) : nullptr,
@@ -149,11 +151,16 @@ size_t smem_bytes() {
     return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/true);
 }
 
+size_t smem_bytes_ext_cand() {
+    return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/false);
+}
+
 struct DeviceWorkspace {
     at::Tensor g_cost;
     at::Tensor g_tag;
     at::Tensor gl;
     at::Tensor gp;
+    at::Tensor ext_cand;
     at::Tensor st_tmp;
     at::Tensor fi_tmp;
     at::Tensor ov_tmp;
@@ -165,6 +172,7 @@ struct DeviceWorkspace {
 std::mutex g_ws_mu;
 std::map<std::pair<int, uintptr_t>, DeviceWorkspace> g_ws;
 std::map<int, bool> g_smem_configured;
+std::map<int, bool> g_smem_use_ext;
 
 static inline cudaError_t check_cuda_clear(cudaError_t err) {
     if (err != cudaSuccess) (void)cudaGetLastError();
@@ -192,28 +200,39 @@ static inline cudaError_t fitq2_get_max_smem_per_block(int* out, int dev) {
 #endif
 }
 
-void ensure_smem_for_device(int dev) {
+bool ensure_smem_for_device(int dev) {
     std::lock_guard<std::mutex> lk(g_ws_mu);
-    if (g_smem_configured[dev]) return;
-    const size_t sz = smem_bytes();
+    if (g_smem_configured[dev]) return g_smem_use_ext[dev];
+    const size_t sz_in = smem_bytes();
+    const size_t sz_ext = smem_bytes_ext_cand();
     int max_smem = 0;
     cudaError_t qerr = check_cuda_clear(fitq2_get_max_smem_per_block(&max_smem, dev));
     TORCH_CHECK(qerr == cudaSuccess,
                 "fitq2_enc: failed to query max dynamic shared memory on device ", dev, ": ",
                 cudaGetErrorString(qerr));
+#if defined(__HIP_PLATFORM_AMD__)
+    TORCH_CHECK(max_smem > 0 && (size_t)max_smem >= sz_in,
+                "fitq2_enc: dynamic shared memory requirement (", sz_in, " B) exceeds device ", dev,
+                " limit (", max_smem, " B); use the compact fused FITQ 2.0 encoder (<= 48 KiB SMEM) "
+                "or a GPU with >= ", sz_in, " B shared memory per block");
+    g_smem_use_ext[dev] = false;
+#else
+    const bool use_ext = (max_smem > 0 && (size_t)max_smem < sz_in && (size_t)max_smem >= sz_ext);
+    const size_t sz = use_ext ? sz_ext : sz_in;
     TORCH_CHECK(max_smem > 0 && (size_t)max_smem >= sz,
                 "fitq2_enc: dynamic shared memory requirement (", sz, " B) exceeds device ", dev,
                 " limit (", max_smem, " B); use the compact fused FITQ 2.0 encoder (<= 48 KiB SMEM) "
                 "or a GPU with >= ", sz, " B shared memory per block");
-#if !defined(__HIP_PLATFORM_AMD__)
     cudaError_t err = check_cuda_clear(cudaFuncSetAttribute(
         fitq2_viterbi_pass_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         (int)sz
     ));
     TORCH_CHECK(err == cudaSuccess, "fitq2_enc: cudaFuncSetAttribute failed: ", cudaGetErrorString(err));
+    g_smem_use_ext[dev] = use_ext;
 #endif
     g_smem_configured[dev] = true;
+    return g_smem_use_ext[dev];
 }
 
 void clear_workspace() {
@@ -258,15 +277,16 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
 
     c10::cuda::CUDAGuard device_guard(X.device());
     const int dev = X.get_device();
-    ensure_smem_for_device(dev);
-    const size_t shmem = smem_bytes();
+    const bool use_ext_cand = ensure_smem_for_device(dev);
+    const size_t shmem = use_ext_cand ? smem_bytes_ext_cand() : smem_bytes();
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
 
     const Fitq2Cfg cfg = fitq2_make_cfg(mode, V, L, kS_c, f_bits, sc, delta, max_c, centre, unit);
 
     const int64_t max_trans = K * (1LL << kS_c);
     // Bound temporary scratch to ~1.5 GiB per chunk so large batches stay VRAM-safe.
-    const int64_t bytes_per_tile = max_trans * 8 + nsteps * K * 6 + nsteps * 16 + 64;
+    const int64_t ext_cand_bytes = use_ext_cand ? ((int64_t)(2 * FITQ2_MAX_CAND) * (int64_t)sizeof(uint64_t)) : 0LL;
+    const int64_t bytes_per_tile = max_trans * 8 + nsteps * K * 6 + nsteps * 16 + ext_cand_bytes + 64;
     int64_t chunk = (1536LL << 20) / std::max<int64_t>(1, bytes_per_tile);
     if (chunk < 1) chunk = 1;
     if (chunk > B) chunk = B;
@@ -279,6 +299,9 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
         fitq2_ensure_1d(ws.g_tag,  chunk * max_trans, opts_u32);
         fitq2_ensure_1d(ws.gl,     chunk * nsteps * K, opts_u32);
         fitq2_ensure_1d(ws.gp,     chunk * nsteps * K, opts_u16);
+        if (use_ext_cand) {
+            fitq2_ensure_1d(ws.ext_cand, chunk * (int64_t)(2 * FITQ2_MAX_CAND), opts_i64);
+        }
         fitq2_ensure_1d(ws.st_tmp, chunk * nsteps, opts_u32);
         fitq2_ensure_1d(ws.fi_tmp, chunk * nsteps, opts_u32);
         fitq2_ensure_1d(ws.ov_tmp, chunk, opts_u32);
@@ -300,6 +323,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     uint32_t* d_gtag  = reinterpret_cast<uint32_t*>(ws_local.g_tag.data_ptr<int32_t>());
     uint32_t* d_gl    = reinterpret_cast<uint32_t*>(ws_local.gl.data_ptr<int32_t>());
     uint16_t* d_gp    = reinterpret_cast<uint16_t*>(ws_local.gp.data_ptr<int16_t>());
+    uint64_t* d_extc  = use_ext_cand ? reinterpret_cast<uint64_t*>(ws_local.ext_cand.data_ptr<int64_t>()) : nullptr;
     uint32_t* d_st    = reinterpret_cast<uint32_t*>(ws_local.st_tmp.data_ptr<int32_t>());
     uint32_t* d_fi    = reinterpret_cast<uint32_t*>(ws_local.fi_tmp.data_ptr<int32_t>());
     uint32_t* d_ov    = reinterpret_cast<uint32_t*>(ws_local.ov_tmp.data_ptr<int32_t>());
@@ -318,13 +342,13 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
             // Pass 1: rolled by roll0 + nsteps/2, unconstrained; extract midpoint overlap group.
             fitq2_viterbi_pass_kernel<<<bc, NT, shmem, stream>>>(
                 x_chunk, nullptr, nullptr, bc, (int)nsteps, (int)K, roll1, (int)max_trans, cfg,
-                d_gcost, d_gtag, d_gl, d_gp, nullptr, nullptr, d_ov, nullptr, d_stat, false, false
+                d_gcost, d_gtag, d_gl, d_gp, d_extc, nullptr, nullptr, d_ov, nullptr, d_stat, false, false
             );
 
             // Pass 2: rolled by roll0, constrained start = end = overlap, unrolled to canonical order.
             fitq2_viterbi_pass_kernel<<<bc, NT, shmem, stream>>>(
                 x_chunk, d_ov, d_ov, bc, (int)nsteps, (int)K, roll0, (int)max_trans, cfg,
-                d_gcost, d_gtag, d_gl, d_gp, d_st, d_fi, nullptr, d_mse, d_stat, true, true
+                d_gcost, d_gtag, d_gl, d_gp, d_extc, d_st, d_fi, nullptr, d_mse, d_stat, true, true
             );
 
             // Merge minimum-MSE valid tail-biting tile across starts.

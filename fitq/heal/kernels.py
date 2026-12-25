@@ -25,7 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from fitq.convert.a8 import _resolve_a8_block_size
-from fitq.convert.runtime.compat import mm_f32
+from fitq.convert.runtime.compat import mm_f32, supports_grouped_mm, supports_triton_cuda
 from fitq.format.hadamard import RHT, hadamard_matrix
 from fitq.format.header import split_streams_to_states, streams_to_states, untile
 
@@ -130,7 +130,7 @@ if HAS_TRITON:
 
 def u8_to_bf16_dequant(q_u8: torch.Tensor, centre: float, unit: float) -> torch.Tensor:
     """Fast single-pass ``((q_u8.float() - centre) * unit).bfloat16()``."""
-    if HAS_TRITON and q_u8.is_cuda and q_u8.is_contiguous():
+    if HAS_TRITON and q_u8.is_cuda and q_u8.is_contiguous() and supports_triton_cuda(q_u8.device):
         out = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
         n = int(q_u8.numel())
         if n > 0:
@@ -146,7 +146,7 @@ def u8_to_bf16_dequant_batched(
     q_u8: torch.Tensor, centre: torch.Tensor, unit: torch.Tensor
 ) -> torch.Tensor:
     """Single-launch 3D batched ``[E, N, K] uint8 -> bf16`` with per-expert ``centre/unit``."""
-    if HAS_TRITON and q_u8.is_cuda and q_u8.is_contiguous():
+    if HAS_TRITON and q_u8.is_cuda and q_u8.is_contiguous() and supports_triton_cuda(q_u8.device):
         E = int(q_u8.shape[0])
         n_per_e = int(q_u8.numel() // max(1, E))
         out = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
@@ -176,6 +176,7 @@ def a8_block_quantize_rescale(
     if (
         HAS_TRITON
         and x_rot.is_cuda
+        and supports_triton_cuda(x_rot.device)
         and blk_k > 0
         and (blk_k & (blk_k - 1)) == 0
         and blk_k <= 2048
@@ -688,7 +689,7 @@ class _StreamGroupedPackedScaleMatmulFn(torch.autograd.Function):
         if active:
             max_ex = max(1, min(64, int(chunk_bytes) // max(1, n_r * k_c * 3)))
             a_bf16 = a_sc if a_sc.dtype == torch.bfloat16 else a_sc.to(torch.bfloat16)
-            use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+            use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm") and supports_grouped_mm(dev)
             for c0 in range(0, len(active), max_ex):
                 chunk = active[c0 : c0 + max_ex]
                 chunk_es = [e for e, _, _ in chunk]
@@ -738,7 +739,7 @@ class _StreamGroupedPackedScaleMatmulFn(torch.autograd.Function):
         active = ctx.active
         if active:
             max_ex = max(1, min(64, int(ctx.chunk_bytes) // max(1, ctx.n_rows * ctx.k_cols * 3)))
-            use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+            use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm") and supports_grouped_mm(dev)
             for c0 in range(0, len(active), max_ex):
                 chunk = active[c0 : c0 + max_ex]
                 chunk_es = [e for e, _, _ in chunk]
@@ -786,7 +787,7 @@ class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
             z_bf16 = torch.empty((m_tok, N_r), dtype=torch.bfloat16, device=dev)
             if active:
                 max_ex = max(1, min(64, DEFAULT_STREAM_EXPERT_CHUNK_BYTES // max(1, N_r * K_c * 3)))
-                use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+                use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm") and supports_grouped_mm(dev)
                 for c0 in range(0, len(active), max_ex):
                     chunk = active[c0 : c0 + max_ex]
                     chunk_es = [e for e, _, _ in chunk]
@@ -812,7 +813,7 @@ class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
             w_hi = u8_to_bf16_dequant_batched(q_dev, centre, unit)
             if offload_q:
                 del q_dev
-            if dev.type == "cuda" and hasattr(torch, "_grouped_mm"):
+            if dev.type == "cuda" and hasattr(torch, "_grouped_mm") and supports_grouped_mm(dev):
                 z_bf16 = torch._grouped_mm(a_bf16, w_hi.transpose(1, 2), offs=offs)
             else:
                 # CPU fallback for unit tests
@@ -855,7 +856,7 @@ class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
             grad_a = torch.empty((m_tok, K_c), dtype=ctx.a_dtype, device=dev)
             if active:
                 max_ex = max(1, min(64, DEFAULT_STREAM_EXPERT_CHUNK_BYTES // max(1, N_r * K_c * 3)))
-                use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+                use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm") and supports_grouped_mm(dev)
                 for c0 in range(0, len(active), max_ex):
                     chunk = active[c0 : c0 + max_ex]
                     chunk_es = [e for e, _, _ in chunk]
@@ -881,7 +882,7 @@ class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
             w_hi = u8_to_bf16_dequant_batched(q_dev, centre, unit)
             if ctx.offload_q:
                 del q_dev
-            if dev.type == "cuda" and hasattr(torch, "_grouped_mm"):
+            if dev.type == "cuda" and hasattr(torch, "_grouped_mm") and supports_grouped_mm(dev):
                 grad_a = torch._grouped_mm(gz, w_hi, offs=offs).to(ctx.a_dtype)
             else:
                 outs = []

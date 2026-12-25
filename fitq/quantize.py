@@ -446,16 +446,18 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         cvd = os.environ.get(_visible_devices_var())
         if cvd is not None:
             gpus = [t.strip() for t in cvd.split(",") if t.strip()]
+    from fitq.convert.runtime import build as cuda_build
+
     smi = _query_nvidia_smi_gpus()
     selected_arch: tuple[int, int] | None = None
     if smi:
         selected = [g for g in gpus if g in smi] if gpus else sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
         for gid in selected:
             _, (maj, minr) = smi[gid]
-            if maj < 8:
+            if not cuda_build.is_supported_arch((maj, minr)):
                 raise QuantizeError(
                     f"preflight failed: GPU {gid} has compute capability sm_{maj}{minr}; "
-                    f"FITQ CUDA trellis encoders require NVIDIA Ampere or newer (sm_80+)"
+                    f"FITQ CUDA trellis encoders require NVIDIA Volta (sm_70), Turing (sm_75), or Ampere+ (sm_80+)"
                 )
         if selected:
             selected_arch = smi[selected[0]][1]

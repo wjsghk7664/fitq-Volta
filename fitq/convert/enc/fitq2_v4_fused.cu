@@ -60,9 +60,9 @@ namespace {
 #define V4_GRID_CONST FITQ2_GRID_CONST
 #define V4_SYNCWARP() FITQ2_SYNCWARP()
 
-constexpr int MAX_K = FITQ2_MAX_K;
+[[maybe_unused]] constexpr int MAX_K = FITQ2_MAX_K;
 constexpr int MAX_CAND = FITQ2_MAX_CAND;
-constexpr int MAX_NSTEPS = FITQ2_MAX_NSTEPS;
+[[maybe_unused]] constexpr int MAX_NSTEPS = FITQ2_MAX_NSTEPS;
 constexpr int NBIN_SEL = FITQ2_NBIN_SEL;
 constexpr float X_LIMIT = FITQ2_X_LIMIT;
 
@@ -260,7 +260,7 @@ struct KsTraits<6> {
   static constexpr int NS = 64;
   static constexpr int NBKT = 4;
   static constexpr int BKT_SZ = 64;
-  static constexpr int PASS2_BEAM_STEPS = 61;  // t=0..60 full; 61,62,63 forced ns=1
+  // PASS2_BEAM_STEPS = 61: t=0..60 full; 61,62,63 forced ns=1
   static constexpr int PARTIAL_STEP = -1;
   static constexpr int FORCED_STEPS = 3;
 };
@@ -273,7 +273,7 @@ struct KsTraits<7> {
   static constexpr int NS = 128;
   static constexpr int NBKT = 2;
   static constexpr int BKT_SZ = 128;
-  static constexpr int PASS2_BEAM_STEPS = 61;  // t=0..59 full, t=60 partial (ns=8); 61,62,63 forced ns=1
+  // PASS2_BEAM_STEPS = 61: t=0..59 full, t=60 partial (ns=8); 61,62,63 forced ns=1
   static constexpr int PARTIAL_STEP = 60;
   static constexpr int FORCED_STEPS = 3;
 };
@@ -286,7 +286,7 @@ struct KsTraits<8> {
   static constexpr int NS = 256;
   static constexpr int NBKT = 1;
   static constexpr int BKT_SZ = 256;
-  static constexpr int PASS2_BEAM_STEPS = 61;  // t=0..60 full; 61,62,63 forced ns=1
+  // PASS2_BEAM_STEPS = 61: t=0..60 full; 61,62,63 forced ns=1
   static constexpr int PARTIAL_STEP = -1;
   static constexpr int FORCED_STEPS = 3;
 };
@@ -299,7 +299,7 @@ struct KsTraits<10> {
   static constexpr int NS = 1024;
   static constexpr int NBKT = 1;
   static constexpr int BKT_SZ = 256;           // 256 lo8 entries x 4 hi2
-  static constexpr int PASS2_BEAM_STEPS = 62;  // t=0..60 full, t=61 partial (ns=256); 62,63 forced ns=1
+  // PASS2_BEAM_STEPS = 62: t=0..60 full, t=61 partial (ns=256); 62,63 forced ns=1
   static constexpr int PARTIAL_STEP = 61;
   static constexpr int FORCED_STEPS = 2;
 };
@@ -3894,9 +3894,7 @@ __global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
     uint32_t* __restrict__ g_tag_all,
     uint32_t* __restrict__ gl_all,
     uint16_t* __restrict__ gp_all,
-#ifdef __HIP_PLATFORM_AMD__
     uint64_t* __restrict__ ex_cand_all,
-#endif
     int64_t* __restrict__ states_out,
     float* __restrict__ mse_out,
     int* __restrict__ status_out) {
@@ -3911,11 +3909,9 @@ __global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
   uint32_t* g_tag  = g_tag_all  + (size_t)blockIdx.x * (size_t)max_trans;
   uint32_t* gl     = gl_all     + (size_t)blockIdx.x * (size_t)cfg.nsteps * (size_t)cfg.K;
   uint16_t* gp     = gp_all     + (size_t)blockIdx.x * (size_t)cfg.nsteps * (size_t)cfg.K;
-#ifdef __HIP_PLATFORM_AMD__
-  uint64_t* const ex_cand64 = ex_cand_all + (size_t)blockIdx.x * (size_t)(2 * MAX_CAND);
-#else
-  uint64_t* const ex_cand64 = nullptr;
-#endif
+  uint64_t* const ex_cand64 = (ex_cand_all != nullptr)
+      ? (ex_cand_all + (size_t)blockIdx.x * (size_t)(2 * MAX_CAND))
+      : nullptr;
 
   while (true) {
     if (threadIdx.x == 0) {
@@ -3961,11 +3957,8 @@ __global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
 // Host workspace, kernel launch & dispatch
 // -----------------------------------------------------------------------------
 
-#ifdef __HIP_PLATFORM_AMD__
-constexpr size_t EXACT_SMEM_BYTES = fitq2_exact_smem_bytes(4 * 64, /*cand_in_smem=*/false);
-#else
-constexpr size_t EXACT_SMEM_BYTES = fitq2_exact_smem_bytes(4 * 64, /*cand_in_smem=*/true);
-#endif
+constexpr size_t EXACT_SMEM_IN_SMEM  = fitq2_exact_smem_bytes(4 * 64, /*cand_in_smem=*/true);
+constexpr size_t EXACT_SMEM_EXT_CAND = fitq2_exact_smem_bytes(4 * 64, /*cand_in_smem=*/false);
 
 struct V4Workspace {
   at::Tensor pool;        // overlaid: fast per-CTA pool OR sequential exact retry scratch
@@ -3982,6 +3975,7 @@ std::mutex g_v4_mu;
 std::map<std::pair<int, uintptr_t>, V4Workspace> g_v4_ws;
 std::map<int, int> g_v4_sm_count;
 std::map<int, bool> g_v4_ex_smem_set;
+std::map<int, bool> g_v4_ex_use_ext;
 std::map<std::pair<int, const void*>, int> g_v4_kern_blks_per_sm;
 
 int get_sm_count(int dev) {
@@ -4006,22 +4000,36 @@ int get_sm_count(int dev) {
 #endif
 }
 
-void ensure_exact_smem(int dev) {
+bool ensure_exact_smem(int dev) {
   std::lock_guard<std::mutex> lk(g_v4_mu);
-  if (g_v4_ex_smem_set[dev]) return;
+  if (g_v4_ex_smem_set[dev]) return g_v4_ex_use_ext[dev];
 #ifdef __HIP_PLATFORM_AMD__
   int max_smem = 0;
   TORCH_CHECK(hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
-  TORCH_CHECK((size_t)max_smem >= EXACT_SMEM_BYTES,
-              "fitq2_v4_fused: fallback dynamic shared memory (", EXACT_SMEM_BYTES,
+  TORCH_CHECK((size_t)max_smem >= EXACT_SMEM_EXT_CAND,
+              "fitq2_v4_fused: fallback dynamic shared memory (", EXACT_SMEM_EXT_CAND,
               " B) exceeds ROCm device ", dev, " LDS limit (", max_smem, " B)");
+  g_v4_ex_use_ext[dev] = true;
 #else
+  int max_smem = 0;
+  cudaError_t qerr = cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+  if (qerr != cudaSuccess || max_smem <= 0) {
+    (void)cudaGetLastError();
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev));
+  }
+  const bool use_ext = ((size_t)max_smem < EXACT_SMEM_IN_SMEM);
+  const size_t ex_sz = use_ext ? EXACT_SMEM_EXT_CAND : EXACT_SMEM_IN_SMEM;
+  TORCH_CHECK((size_t)max_smem >= ex_sz,
+              "fitq2_v4_fused: fallback dynamic shared memory (", ex_sz,
+              " B) exceeds CUDA device ", dev, " limit (", max_smem, " B)");
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       fitq2_v4_exact_retry_kern,
       cudaFuncAttributeMaxDynamicSharedMemorySize,
-      (int)EXACT_SMEM_BYTES));
+      (int)ex_sz));
+  g_v4_ex_use_ext[dev] = use_ext;
 #endif
   g_v4_ex_smem_set[dev] = true;
+  return g_v4_ex_use_ext[dev];
 }
 
 
@@ -4216,11 +4224,9 @@ void encode_tiles_core(
   const int64_t w_tag  = align4((int64_t)ex_grid * max_trans);
   const int64_t w_gl   = align4((int64_t)ex_grid * nsteps * K);
   const int64_t w_gp   = align4(((int64_t)ex_grid * nsteps * K + 1) / 2);
-#ifdef __HIP_PLATFORM_AMD__
-  const int64_t w_cand = align4((int64_t)ex_grid * 4 * MAX_CAND);
-#else
-  const int64_t w_cand = 0;
-#endif
+  const bool ex_use_ext = ensure_exact_smem(dev);
+  const size_t ex_smem = ex_use_ext ? EXACT_SMEM_EXT_CAND : EXACT_SMEM_IN_SMEM;
+  const int64_t w_cand = ex_use_ext ? align4((int64_t)ex_grid * 4 * MAX_CAND) : 0;
   const int64_t ex_words = w_cost + w_tag + w_gl + w_gp + w_cand;
 
   V4Workspace ws_local;
@@ -4314,9 +4320,7 @@ void encode_tiles_core(
   uint32_t* ex_tag_p  = ex_cost_p + w_cost;
   uint32_t* ex_gl_p   = ex_tag_p + w_tag;
   uint16_t* ex_gp_p   = reinterpret_cast<uint16_t*>(ex_gl_p + w_gl);
-#ifdef __HIP_PLATFORM_AMD__
-  uint64_t* ex_cand_p = reinterpret_cast<uint64_t*>(ex_gl_p + w_gl + w_gp);
-#endif
+  uint64_t* ex_cand_p = ex_use_ext ? reinterpret_cast<uint64_t*>(ex_gl_p + w_gl + w_gp) : nullptr;
 
   ExactCfg ecfg{};
   ecfg.base = fitq2_make_cfg(mode, 4, L_bits, kS_c, f_bits, sc, delta, max_c, centre, unit);
@@ -4327,7 +4331,7 @@ void encode_tiles_core(
   ecfg.n_items = (int)n_items;
   for (int s = 0; s < 4; s++) ecfg.rolls[s] = rolls[s];
 
-  fitq2_v4_exact_retry_kern<<<ex_grid, 256, EXACT_SMEM_BYTES, stream>>>(
+  fitq2_v4_exact_retry_kern<<<ex_grid, 256, ex_smem, stream>>>(
       x_ptr,
       d_meta,
       ws_local.retry_items.data_ptr<int32_t>(),
@@ -4339,9 +4343,7 @@ void encode_tiles_core(
       ex_tag_p,
       ex_gl_p,
       ex_gp_p,
-#ifdef __HIP_PLATFORM_AMD__
       ex_cand_p,
-#endif
       out_st_items,
       out_ms_items,
       out_stat_items);

@@ -221,8 +221,10 @@ class _ExpertTransfers:
         self.slots = []
         self.pending = {}
         self.native = False
-        if (source.device.type != "cpu" or dev.type != "cuda" or source.dtype != torch.bfloat16
-                or not source.is_contiguous() or torch.version.hip or torch.cuda.get_device_capability(dev)[0] < 8):
+        from fitq.convert.runtime import build as cuda_build
+        if (source.device.type != "cpu" or dev.type != "cuda" or source.dtype not in (torch.bfloat16, torch.float16)
+                or not source.is_contiguous() or torch.version.hip
+                or not cuda_build.is_supported_arch(torch.cuda.get_device_capability(dev))):
             return
         tile = source[:step]
         size = tile.numel() * tile.element_size()

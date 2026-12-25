@@ -110,7 +110,8 @@ def load_arch(
     from fitq.convert.settings import ModelSettings, for_model
 
     if dtype is None:
-        dtype = torch.bfloat16
+        from fitq.convert.runtime.compat import default_compute_dtype
+        dtype = default_compute_dtype(device)
     st = settings if isinstance(settings, ModelSettings) else for_model(path, settings)
     cp = st.arch["code_path"]
     discover_family_code_paths()

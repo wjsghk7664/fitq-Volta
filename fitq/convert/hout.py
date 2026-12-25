@@ -33,7 +33,9 @@ from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.hout_fast import (
     ScatterSeqSum as _ScatterSeqSum,
     gather_seq_sum as _gather_seq_sum,
+    hilo_split as _hilo,
     load_verified_torch as _load_verified_torch_checked,
+    mm32_fast as _mm32,
     pack_sym_triu_fast,
     syrk_add_inplace,
     unpack_sym_triu_fast,
@@ -155,13 +157,6 @@ def _tc_ok(*ts: torch.Tensor) -> bool:
     return all(t.is_cuda for t in ts)
 
 
-def _hilo(X: torch.Tensor, sums: str):
-    if X.dtype == torch.bfloat16:
-        return X, None
-    hi = X.to(torch.bfloat16)
-    return (hi, None) if sums == "bf16" else (hi, (X.float() - hi.float()).to(torch.bfloat16))
-
-
 def _gram_add(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
     """``acc [m, m] fp32 += X^T X`` for ``X [T, m]`` under ``sums`` (``ieee`` | ``bf16`` | ``split``)."""
     syrk_add_inplace(acc, X, sums)
@@ -175,6 +170,9 @@ def _blocks(X: torch.Tensor, b: int = BLK, sums: str = "ieee") -> torch.Tensor:
         return torch.bmm(Xb.transpose(1, 2), Xb)
     from fitq.convert.runtime.compat import bmm_f32
     hi, lo = _hilo(X, sums)
+    if hi is None:
+        Xb = X.float().view(T, m // b, b).transpose(0, 1)
+        return torch.bmm(Xb.transpose(1, 2), Xb)
     hb = hi.reshape(T, m // b, b).transpose(0, 1)
     out = bmm_f32(hb.transpose(1, 2), hb)
     if lo is not None:
@@ -182,13 +180,6 @@ def _blocks(X: torch.Tensor, b: int = BLK, sums: str = "ieee") -> torch.Tensor:
         out += c
         out += c.transpose(1, 2)
     return out
-
-
-def _mm32(a: torch.Tensor, b: torch.Tensor, sums: str) -> torch.Tensor:
-    if sums == "ieee" or not _tc_ok(a, b):
-        return a.float() @ b.float()
-    from fitq.convert.runtime.compat import mm_f32
-    return mm_f32(a.to(torch.bfloat16), b.to(torch.bfloat16))
 
 
 def _silu_grad(a: torch.Tensor) -> torch.Tensor:
@@ -212,8 +203,9 @@ EXPERT_MODES = ("off", "loop", "grouped_seq")
 
 
 def _gmm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    """Rows of a sorted by group times b[g] ([G, K, N]) -> [rows, N] via ``F.grouped_mm`` on CUDA BF16."""
-    if (a.is_cuda and not getattr(torch.version, "hip", None)
+    """Rows of a sorted by group times b[g] ([G, K, N]) -> [rows, N] via ``F.grouped_mm`` on CUDA BF16 sm_80+."""
+    from fitq.convert.runtime.compat import supports_grouped_mm
+    if (a.is_cuda and supports_grouped_mm(a.device)
             and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
             and hasattr(F, "grouped_mm") and a.shape[0] > 0
             and a.shape[-1] % 8 == 0 and b.shape[-1] % 8 == 0):
@@ -388,9 +380,11 @@ def _set_experts(arch, block, mode: str) -> None:
         ex.forward = experts_grouped_forward.__get__(ex)
     elif mode == "loop":
         ex._force_loop = True
-    elif (mode == "off" and torch.device(arch.dev).type == "cuda" and not getattr(torch.version, "hip", None)
+    elif (mode == "off" and torch.device(arch.dev).type == "cuda"
           and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm")):
-        if (hasattr(ex, "gate_up_proj") and hasattr(ex, "down_proj")
+        from fitq.convert.runtime.compat import supports_grouped_mm
+        if (supports_grouped_mm(arch.dev)
+                and hasattr(ex, "gate_up_proj") and hasattr(ex, "down_proj")
                 and ex.gate_up_proj.shape[1] % 8 == 0 and ex.gate_up_proj.shape[2] % 8 == 0
                 and ex.down_proj.shape[1] % 8 == 0 and ex.down_proj.shape[2] % 8 == 0):
             ex._seq_sum = True
@@ -1737,9 +1731,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     torch.use_deterministic_algorithms(True, warn_only=bool(getattr(torch.version, "hip", None)))
     prec = _Ieee()
     reader_arch = arch
+    from fitq.convert.runtime.compat import supports_grouped_mm
     if getattr(arch, "supports_packed_hout", False) and (experts == "grouped_seq" or (
             experts == "off" and torch.device(dev).type == "cuda"
-            and not getattr(torch.version, "hip", None) and hasattr(F, "grouped_mm"))):
+            and supports_grouped_mm(dev) and hasattr(F, "grouped_mm"))):
         from copy import copy
         reader_arch = copy(arch)
         reader_arch._packed_hout = True

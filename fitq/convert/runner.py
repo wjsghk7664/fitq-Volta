@@ -874,6 +874,8 @@ def resolve_unit_params(
         cands = [
             f"{xm}.{kind}_proj",
             f"{xm}.{kind}",
+            f"experts.{kind}_proj",
+            f"experts.{kind}",
             f"mlp.experts.{kind}_proj",
             f"block_sparse_moe.experts.{kind}_proj",
         ]
@@ -886,6 +888,14 @@ def resolve_unit_params(
         for pname, p in params.items():
             if "experts" in pname and pname.endswith(".weight"):
                 if any(f".{t}_proj.weight" in pname or f".{t}.weight" in pname for t in toks):
+                    matched.append(p)
+        if not matched:
+            fused_toks = (f".{kind}_proj", f".{kind}", f"{kind}_proj")
+            for pname, p in params.items():
+                if "experts" in pname and p.ndim == 3 and (
+                    any(pname.endswith(ft) for ft in fused_toks)
+                    or (fused.get(kind) and pname.endswith(f".{fused[kind]}"))
+                ):
                     matched.append(p)
         if not matched:
             raise error_cls(

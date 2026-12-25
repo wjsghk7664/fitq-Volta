@@ -229,7 +229,7 @@ def is_standard_hf_transformer(cfg: dict, tensor_names: list[str], model_type: s
         )
         for n in tensor_names
     ) and any(
-        any(s in n for s in (".mlp.", ".block_sparse_moe.")) for n in tensor_names
+        any(s in n for s in (".mlp.", ".block_sparse_moe.", ".experts.")) for n in tensor_names
     )
     is_moe_cfg = any(
         isinstance(tc.get(k), int) and tc[k] > 1
@@ -298,8 +298,26 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
         ".self_attn.q_a_proj." in n or ".self_attn.kv_a_proj_with_mqa." in n for n in tensor_names
     )
     has_block_sparse = any(".block_sparse_moe." in n for n in tensor_names)
-    experts_mod = "block_sparse_moe.experts" if has_block_sparse else "mlp.experts"
-    router_mod = "block_sparse_moe.gate" if has_block_sparse else "mlp.gate"
+    has_top_experts = bool(
+        not has_block_sparse
+        and any(re.search(r"\.layers\.\d+\.experts\.", n) for n in tensor_names)
+        and not any(".mlp.experts." in n for n in tensor_names)
+    )
+    has_top_router = bool(
+        not has_block_sparse
+        and any(re.search(r"\.layers\.\d+\.router\.", n) for n in tensor_names)
+        and not any(".mlp.gate." in n for n in tensor_names)
+    )
+    experts_mod = (
+        "block_sparse_moe.experts"
+        if has_block_sparse
+        else ("experts" if has_top_experts else "mlp.experts")
+    )
+    router_mod = (
+        "block_sparse_moe.gate"
+        if has_block_sparse
+        else ("router" if has_top_router else "mlp.gate")
+    )
     exp_esc = re.escape(experts_mod)
     rtr_esc = re.escape(router_mod)
 
@@ -328,7 +346,7 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
             {"role": "experts", "match": rf"{{layer}}{exp_esc}\.\d+\.(w1|w2|w3|gate_proj|up_proj|down_proj)\.weight$", "kind": "packed"},
             {"role": "experts", "match": rf"{{layer}}{exp_esc}\.(gate_up_proj|down_proj|w13_weight|w2_weight)$", "kind": "packed"},
             {"role": "shared", "match": r"{layer}mlp\.shared_expert[s]?\.(gate|up|down)_proj\.weight$", "kind": "packed"},
-            {"role": "router", "match": rf"{{layer}}({rtr_esc}|mlp\.shared_expert_gate)\.(weight|bias|e_score_correction_bias)$", "kind": "exact"},
+            {"role": "router", "match": rf"{{layer}}({rtr_esc}|mlp\.shared_expert_gate)\.(proj\.weight|scale|per_expert_scale|weight|bias|e_score_correction_bias)$", "kind": "exact"},
         ])
     roles.extend([
         {"role": "mtp", "match": r"^(language_model\.)?mtp\.|{layer}(eh_proj|enorm|hnorm|shared_head)\.", "kind": "exact"},
