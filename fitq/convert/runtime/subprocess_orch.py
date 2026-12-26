@@ -282,6 +282,28 @@ def query_nvidia_smi_gpus() -> dict[str, tuple[int, tuple[int, int]]]:
         return {}
 
 
+def query_nvidia_smi_uuid_map() -> dict[str, str]:
+    """Return ``{gpu_uuid: physical_index_str}`` via ``nvidia-smi`` for normalizing UUID-based GPU selectors."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if r.returncode != 0:
+            return {}
+        out: dict[str, str] = {}
+        for ln in r.stdout.splitlines():
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                out[parts[1]] = parts[0]
+                out[parts[1].lower()] = parts[0]
+        return out
+    except OSError:
+        return {}
+
+
 def compute_row_ranges(total_rows: int, n_shards: int) -> list[tuple[int, int]]:
     """Evenly partition ``total_rows`` into up to ``n_shards`` contiguous half-open ``[r0, r1)`` slices."""
     n = max(1, int(total_rows))

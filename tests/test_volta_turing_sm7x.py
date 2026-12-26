@@ -366,6 +366,44 @@ def test_r1_compute_dtype_signature_and_mixed_gpu_preflight(monkeypatch, tmp_pat
     fq_quantize._preflight_checks(res_plan_2, types.SimpleNamespace(device="cuda:0"))
     assert res_plan_2["compute_dtype"] == "torch.float16"
 
+    # 6. R3 regressions:
+    # (a) UUID-based mixed GPU allocation (CUDA_VISIBLE_DEVICES / plan['gpus'] with GPU-UUID) catches mixed dtype!
+    monkeypatch.setattr(
+        fq_quantize,
+        "_query_nvidia_smi_uuid_map",
+        lambda: {"GPU-aaaa": "0", "gpu-aaaa": "0", "GPU-bbbb": "1", "gpu-bbbb": "1"},
+    )
+    uuid_mix = {
+        "model": str(model_dir),
+        "out": str(tmp_path / "out_uuid_mix"),
+        "work": str(tmp_path / "work_uuid_mix"),
+        "device": "cuda:0",
+        "gpus": ["GPU-aaaa", "GPU-bbbb"],
+        "stages": [{"name": "convert"}],
+    }
+    with pytest.raises(fq_quantize.QuantizeError, match="incompatible default compute dtypes"):
+        fq_quantize._preflight_checks(dict(uuid_mix), args)
+
+    # (b) pmvit._load_enc sets torch.cuda.device(dev) before loading CUDA extension (multi-GPU mixed arch safety)
+    entered: list[object] = []
+
+    class _RecDev:
+        def __init__(self, d):
+            self.d = d
+
+        def __enter__(self):
+            entered.append(self.d)
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(pmvit, "_use_metal_backend", lambda _d=None: False)
+    monkeypatch.setattr(torch.cuda, "device", lambda d: _RecDev(d))
+    monkeypatch.setattr(pmvit, "load", lambda name: f"loaded:{name}")
+    got = pmvit._load_enc("fitq2_v4_fused", torch.device("cuda:1"))
+    assert got == "loaded:fitq2_v4_fused"
+    assert entered == [torch.device("cuda:1")]
+
 
 def test_r1_fp16_guard_overflow_and_long_stream_isolation(monkeypatch):
     from contextlib import contextmanager

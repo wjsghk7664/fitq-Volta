@@ -392,6 +392,34 @@ def _peek_prebuilt_calib_rows(text_dir: Path) -> tuple[int | None, int | None]:
     return rows, base_rows
 
 
+def _query_nvidia_smi_uuid_map() -> dict[str, str]:
+    from fitq.convert.runtime.subprocess_orch import query_nvidia_smi_uuid_map
+
+    return query_nvidia_smi_uuid_map()
+
+
+def _normalize_gpu_tokens(
+    tokens: list[str],
+    smi: dict[str, tuple[str, tuple[int, int]]],
+) -> list[str]:
+    """Resolve numeric GPU indices and ``GPU-...`` / ``MIG-...`` UUIDs against ``smi`` physical indices."""
+    uuid_map: dict[str, str] | None = None
+    out: list[str] = []
+    for tok in tokens:
+        t = tok.strip()
+        if not t:
+            continue
+        if t in smi:
+            out.append(t)
+            continue
+        if uuid_map is None:
+            uuid_map = _query_nvidia_smi_uuid_map()
+        mapped = uuid_map.get(t) or uuid_map.get(t.lower())
+        if mapped and mapped in smi:
+            out.append(mapped)
+    return out
+
+
 def _resolve_selected_cuda_gpus(
     plan: dict,
     *,
@@ -401,17 +429,17 @@ def _resolve_selected_cuda_gpus(
     """Return ``(selected_gpu_ids, is_multi_gpu_run)`` for CUDA preflight & compute-dtype resolution.
 
     Explicit single-device targets (e.g. ``--device cuda:0`` or ``cuda`` with empty ``plan['gpus']``)
-    select ONLY that target GPU (respecting ``CUDA_VISIBLE_DEVICES``) rather than all host GPUs.
+    select ONLY that target GPU (respecting ``CUDA_VISIBLE_DEVICES`` and GPU UUIDs) rather than all host GPUs.
     """
     all_ids = sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
-    plan_gpus = [str(g) for g in (plan.get("gpus") or []) if str(g).strip()]
+    plan_gpus = [str(g).strip() for g in (plan.get("gpus") or []) if str(g).strip()]
     if plan_gpus:
-        selected = [g for g in plan_gpus if g in smi]
+        selected = _normalize_gpu_tokens(plan_gpus, smi)
         return selected, len(plan_gpus) > 1
 
     cvd = os.environ.get(_visible_devices_var())
     visible = (
-        [t.strip() for t in cvd.split(",") if t.strip() and t.strip() in smi]
+        _normalize_gpu_tokens([t.strip() for t in cvd.split(",") if t.strip()], smi)
         if cvd is not None
         else all_ids
     )

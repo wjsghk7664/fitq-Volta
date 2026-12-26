@@ -70,6 +70,9 @@ def _load_enc(name: str, dev: torch.device | None = None):
     """Load encoder extension ``name`` for CUDA/ROCm or Apple Silicon Metal based on tensor/host device."""
     if _use_metal_backend(dev):
         return _metal.load_metal(name)
+    if dev is not None and dev.type == "cuda":
+        with torch.cuda.device(dev):
+            return load(name)
     return load(name)
 
 
@@ -519,7 +522,7 @@ class PMCode:
             "fitq2_v4_fused" if self.V == 4 else
             ("fitq2_v8_fused" if self.V == 8 else "fitq2_v16_fused")
         )
-        st, status = load(ext_name).encode_tiles_ldlq(
+        st, status = _load_enc(ext_name, X_raw.device).encode_tiles_ldlq(
             X_raw, s_row, int(K), int(self.starts),
             mode_id, int(self.V), int(self.L), int(self.kS_c),
             int(self.f_bits), int(self.sc), int(self.delta), int(f2["max_c"]),
@@ -726,7 +729,7 @@ class PMCode:
                         f"({max_smem_optin(X.device)} B)"
                     )
                 smem_cache[smem_key] = True
-            st, status = load(ext_name).encode_tiles(
+            st, status = _load_enc(ext_name, X.device).encode_tiles(
                 X.float().contiguous(),
                 int(K_eff),
                 int(self.starts),
