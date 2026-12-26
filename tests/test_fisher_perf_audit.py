@@ -1925,13 +1925,14 @@ def test_fisher_gcur_cpu_and_mid_shard_chunk_resume_bit_exact_and_refusals(tmp_p
     assert not cp4.exists() and not sp4.exists()
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required"))])
-def test_expert_weights_raw_bytes_and_faults(monkeypatch, device):
+def test_expert_weights_raw_bytes_and_faults(monkeypatch, device, dtype):
     from fitq.budget import probe_math as pm
 
     monkeypatch.setenv("FITQ_STANDIN_EXPERT_BATCH", "2")
-    w = torch.randn(7, 32, 48, generator=torch.Generator().manual_seed(311)).bfloat16()
+    w = torch.randn(7, 32, 48, generator=torch.Generator().manual_seed(311)).to(dtype)
     w[0].fill_(-0.)
     w[1].fill_(0.5)
     saved = w.clone()

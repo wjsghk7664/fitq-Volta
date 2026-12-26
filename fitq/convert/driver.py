@@ -490,7 +490,7 @@ def main(argv=None):
 
     sig_inputs = dict(recipe=rec, code=choice.describe(), kernels=kernel_sources(),
                       package={"version": fitq_version, "sha256": package_digest()},
-                      precision=precision,
+                      precision=precision, dtype=str(arch.dtype),
                       mtp_code=(mtp_choice.describe() if isinstance(mtp_choice, CodeChoice) else (mtp_choice if mtp_choice == "plain8" else None)),
                       **({"role_codes": {r: c if isinstance(c, str) else c.describe()
                                          for r, c in sorted(role_choice.items())}}

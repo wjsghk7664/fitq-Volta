@@ -387,7 +387,7 @@ def _rotated_standin_3d_multi(
                     .transpose(-2, -1)) if use_rot_out else Qr
             Q = ((Q_in.reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) * si[:, None, :]) if use_rot_in else Q_in
             if weights_only:
-                stored = Q.bfloat16() if transfers.native else Q
+                stored = Q.to(orig_dtype) if transfers.native else Q
                 bounds = torch.stack(torch.aminmax(stored)).to(orig_dtype)
                 finite.logical_and_(torch.isfinite(bounds).all())
                 transfers.store(slot, outs[j][e0:e1], stored)

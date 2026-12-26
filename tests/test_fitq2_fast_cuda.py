@@ -51,15 +51,16 @@ def test_decode_matches_qbytes(monkeypatch, name):
 @pytest.mark.parametrize(("lazy", "n"), [(1, 17), (33, 99), (128, 256)])
 def test_plain8_matches_triton(monkeypatch, lazy, n):
     from fitq.convert.quantizers import Plain8Quantizer
-    from fitq.convert.rounding_fast import can_use_plain_triton, ldlq_plain_triton
+    from fitq.convert.rounding_fast import _HAS_TRITON, can_use_plain_triton, ldlq_plain_triton
+    from fitq.convert.runtime.compat import supports_triton_cuda
 
     torch.manual_seed(42)
     W = torch.randn(17, n, device="cuda")
     X = torch.randn(320, W.size(1), device=W.device)
     H = X.T @ X
     q = Plain8Quantizer(fp32_scales=True)
-    if not can_use_plain_triton(W, q, lazy):
-        pytest.skip("Triton unavailable")
+    if not (_HAS_TRITON and supports_triton_cuda(W.device) and can_use_plain_triton(W, q, lazy)):
+        pytest.skip("Triton unavailable or unsupported on this GPU")
     ext = build.load("fitq2_fast_cuda")
     block = Mock(wraps=ext.plain8_block)
     refit = Mock(wraps=ext.plain8_refit)
@@ -71,6 +72,35 @@ def test_plain8_matches_triton(monkeypatch, lazy, n):
     monkeypatch.setattr(build, "cuda_fast_ops", lambda device: None)
     baseline = Plain8Quantizer(fp32_scales=True)
     expected = ldlq_plain_triton(W, H, baseline, 0.01, lazy, "plain8")
+    assert torch.equal(q._u8, baseline._u8)
+    assert torch.equal(q.s.view(torch.int32), baseline.s.view(torch.int32))
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@requires_nvidia_sm80
+@pytest.mark.parametrize(("lazy", "n"), [(1, 17), (33, 99), (128, 256)])
+def test_plain8_fast_cuda_matches_reference(monkeypatch, lazy, n):
+    from fitq.convert import rounding_fast
+    from fitq.convert.quantizers import Plain8Quantizer
+    from fitq.convert.rounding import ldlq
+
+    torch.manual_seed(42)
+    W = torch.randn(17, n, device="cuda")
+    X = torch.randn(320, W.size(1), device=W.device)
+    H = X.T @ X
+    q = Plain8Quantizer(fp32_scales=True)
+    assert rounding_fast.can_use_plain_triton(W, q, lazy)
+    ext = build.load("fitq2_fast_cuda")
+    block = Mock(wraps=ext.plain8_block)
+    refit = Mock(wraps=ext.plain8_refit)
+    monkeypatch.setattr(ext, "plain8_block", block)
+    monkeypatch.setattr(ext, "plain8_refit", refit)
+    actual = rounding_fast.ldlq_plain_triton(W, H, q, 0.01, lazy, "plain8")
+    assert block.call_count == (n + lazy - 1) // lazy
+    refit.assert_called_once()
+    monkeypatch.setattr(rounding_fast, "can_use_plain_triton", lambda *_a, **_k: False)
+    baseline = Plain8Quantizer(fp32_scales=True)
+    expected = ldlq(W, H, baseline, 0.01, lazy, "plain8")
     assert torch.equal(q._u8, baseline._u8)
     assert torch.equal(q.s.view(torch.int32), baseline.s.view(torch.int32))
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))

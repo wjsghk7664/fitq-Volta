@@ -607,6 +607,35 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
+def nvcc_supported_archs() -> set[tuple[int, int]] | None:
+    """Return the set of ``(major, minor)`` sm targets supported by local ``nvcc --list-gpu-code``, or None if unavailable."""
+    if is_hip():
+        return None
+    nvcc: str | None = None
+    try:
+        cand = Path(cuda_home()) / "bin" / ("nvcc.exe" if os.name == "nt" else "nvcc")
+        if cand.is_file():
+            nvcc = str(cand)
+    except RuntimeError:
+        pass
+    if nvcc is None:
+        nvcc = shutil.which("nvcc")
+    if not nvcc:
+        return None
+    try:
+        res = subprocess.run([nvcc, "--list-gpu-code"], capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    found: set[tuple[int, int]] = set()
+    for line in res.stdout.splitlines():
+        m = _SM_RE.fullmatch(line.strip())
+        if m:
+            found.add((int(m.group(1)), int(m.group(2))))
+    return found or None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="prebuild the converter's CUDA extensions")
     ap.add_argument("--arch", default=None,
@@ -619,6 +648,16 @@ def main(argv=None):
         archs = [device_arch()]
     elif a.arch == "all":
         archs = list(ARCHS)
+        if not is_hip():
+            supported = nvcc_supported_archs()
+            if supported is not None:
+                skipped = [ar for ar in archs if ar not in supported]
+                archs = [ar for ar in archs if ar in supported]
+                if skipped:
+                    labels = ", ".join(f"sm_{maj}{min_}" for maj, min_ in skipped)
+                    print(f"skipping unsupported nvcc arch(s) for --arch all: {labels}", flush=True)
+                if not archs:
+                    ap.error("no supported CUDA architectures found in nvcc --list-gpu-code")
     else:
         try:
             archs = [parse_arch(a.arch)]

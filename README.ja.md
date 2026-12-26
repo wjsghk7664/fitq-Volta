@@ -58,14 +58,20 @@
 ### 1. 要件とインストール
 
 - **Python 3.10+** および **PyTorch 2.3+**。
-- **CUDA Toolkit:**
-  - **Volta (`sm_70`):** **CUDA Toolkit 12.4–12.9**（`nvcc` + `g++` + `ninja`）— *CUDA 13+ では `sm_70` のオフラインコンパイルが削除されています*。
+- **CUDA Toolkit と PyTorch ホイール互換性:**
+  - **Volta (`sm_70`):** **CUDA Toolkit 12.4–12.9**（`nvcc` + `g++` + `ninja`）および **`sm_70` 対応 PyTorch ホイール**（例: PyTorch `2.6`–`2.10` `cu124`/`cu126`）— *CUDA 13+ では `sm_70` のオフラインコンパイルが削除され、PyTorch `2.11+` の Linux PyPI CUDA ホイールでも `sm_70` サポートが除外されています*。
   - **Turing (`sm_75`)・Ampere+ (`sm_80`–`sm_121`):** CUDA Toolkit `12.x`+。
   - **AMD ROCm / HIP**（Wave32 `RDNA3`/`RDNA4`）および **Apple Silicon（`Metal` MPS）** もアップストリーム同様に利用可能です。
 
 ```bash
 git clone https://github.com/wjsghk7664/fitq-Volta.git
 cd fitq-Volta
+
+# Volta (V100, sm_70): 先に sm_70 対応 PyTorch ホイール（例: CUDA 12.6）をインストールし sm_70 を確認:
+pip install "torch>=2.6,<2.11" --index-url https://download.pytorch.org/whl/cu126
+python3 -c "import torch; archs = torch.cuda.get_arch_list(); print(archs); assert 'sm_70' in archs"
+
+# fitq-Volta のインストール（Turing / Ampere+ 環境ではここから直接開始可能）:
 pip install -e ".[cuda]"
 
 # 任意: CPU ビルドホスト上で全 5 種の FITQ 2.0 CUDA 拡張を事前ビルド

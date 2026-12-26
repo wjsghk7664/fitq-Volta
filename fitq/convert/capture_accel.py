@@ -420,14 +420,26 @@ def run_serial_capture_stream(
                 if getattr(layer, "_fitq_promoted_fp32", False) and x_in.dtype != torch.float32:
                     x_in = x_in.float()
                 y_eff = arch.run_layer(layer, l, x_in, ids_in, **app_kw)
+                out_dtype = getattr(out, "dtype", None) or getattr(arch, "dtype", None)
                 if getattr(arch, "dtype", None) == torch.float16 and not bool(torch.isfinite(y_eff).all()):
-                    if i_b == 0 and not with_up and recd is None:
+                    can_retry = (
+                        st.name == "base"
+                        and i_b == 0
+                        and not with_up
+                        and recd is None
+                        and not getattr(layer, "_fitq_promoted_fp32", False)
+                        and (hooks is None or getattr(hooks, "n_tok", 0) == 0)
+                    )
+                    if can_retry:
                         if hooks is not None:
                             hooks.H.clear()
                             hooks.n.clear()
                             hooks._seen.clear()
                             hooks._call.clear()
                             hooks.leader.clear()
+                            hooks._psd_checked.clear()
+                            hooks._force_fp64.clear()
+                            hooks._kronecker_m.clear()
                             hooks._call_tok_3d = 0
                             hooks._call_tok_2d = 0
                         layer.float()
@@ -435,12 +447,21 @@ def run_serial_capture_stream(
                         y32 = arch.run_layer(layer, l, x_in.float(), ids_in, **app_kw)
                         if not bool(torch.isfinite(y32).all()):
                             raise RuntimeError(f"layer {l}: non-finite activations even after FP32 fallback")
-                        y_eff = y32.to(torch.float16) if float(y32.abs().max()) <= 60000.0 else y32
+                        y_eff = y32
                     else:
                         raise RuntimeError(
-                            f"FITQ_FP16_OVERFLOW: layer {l} batch {i_b} produced non-finite FP16 activations; "
-                            f"rerun with FITQ_COMPUTE_DTYPE=fp32 or FITQ_COMPUTE_DTYPE=bf16"
+                            f"FITQ_FP16_OVERFLOW: layer {l} stream {st.name!r} batch {i_b} produced non-finite FP16 activations; "
+                            f"rerun in a fresh --work directory with FITQ_COMPUTE_DTYPE=fp32 or FITQ_COMPUTE_DTYPE=bf16"
                         )
+                if out_dtype is not None and y_eff.dtype != out_dtype:
+                    y_cast = y_eff.to(out_dtype)
+                    if not bool(torch.isfinite(y_cast).all()):
+                        raise RuntimeError(
+                            f"FITQ_FP16_OVERFLOW: layer {l} stream {st.name!r} batch {i_b} output exceeds {out_dtype} range "
+                            f"(max={float(y_eff.abs().max()):.1f}) and cannot be stored without overflow; "
+                            f"rerun in a fresh --work directory with FITQ_COMPUTE_DTYPE=fp32 or FITQ_COMPUTE_DTYPE=bf16"
+                        )
+                    y_eff = y_cast
                 if with_up:
                     fwd = lambda h: arch.run_layer(layer, l, h, ids_in, **app_kw)  # noqa: E731
                     xt_raw = next(cit)[2] if cit is not None else comp_input(l, par, rows_b)

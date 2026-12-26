@@ -290,6 +290,8 @@ def default_compute_dtype(device="cuda") -> torch.dtype:
         return torch.float16
     if override in ("fp32", "float32", "float"):
         return torch.float32
+    if override not in ("", "auto"):
+        raise ValueError(f"unsupported FITQ_COMPUTE_DTYPE={override!r}; expected auto, bf16, fp16, or fp32")
     if is_volta_or_turing_cuda(device):
         return torch.float16
     return torch.bfloat16

@@ -286,6 +286,7 @@ def plan_signature(plan: dict) -> str:
         "gpus": plan.get("gpus") or [],
         "sizing": sizing_norm,
         "fitq_format": plan.get("fitq_format"),
+        **({"compute_dtype": plan.get("compute_dtype")} if plan.get("compute_dtype") else {}),
         **({"starts": plan.get("starts")} if plan.get("starts", 1) != 1 else {}),
         "out": str(Path(plan["out"]).resolve()),
         "stages": [_normalize_stage_for_signature(s, work_dir=work_dir) for s in plan.get("stages", [])],
@@ -316,7 +317,7 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
                     k: plan.get(k) for k in (
                         "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp",
                         "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
-                        "trust_remote_code", "calib_sources_sha256",
+                        "compute_dtype", "trust_remote_code", "calib_sources_sha256",
                     )
                 }
                 changed = [k for k in sorted(cur_fields) if prev_fields.get(k) != cur_fields.get(k)]
@@ -335,7 +336,7 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
             k: plan.get(k) for k in (
                 "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp",
                 "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
-                "trust_remote_code", "calib_sources_sha256",
+                "compute_dtype", "trust_remote_code", "calib_sources_sha256",
             )
         },
         "toolchain": plan.get("toolchain") or _collect_toolchain_metadata(),
@@ -447,11 +448,19 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         if cvd is not None:
             gpus = [t.strip() for t in cvd.split(",") if t.strip()]
     from fitq.convert.runtime import build as cuda_build
+    from fitq.convert.runtime.compat import default_compute_dtype
+
+    raw_dtype_env = os.environ.get("FITQ_COMPUTE_DTYPE", "auto").strip().lower()
+    if raw_dtype_env not in ("", "auto", "bf16", "bfloat16", "fp16", "float16", "half", "fp32", "float32", "float"):
+        raise QuantizeError(
+            f"preflight failed: unsupported FITQ_COMPUTE_DTYPE={raw_dtype_env!r}; expected auto, bf16, fp16, or fp32"
+        )
 
     smi = _query_nvidia_smi_gpus()
     selected_arch: tuple[int, int] | None = None
     if smi:
         selected = [g for g in gpus if g in smi] if gpus else sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
+        selected_ccs: list[tuple[int, int]] = []
         for gid in selected:
             _, (maj, minr) = smi[gid]
             if not cuda_build.is_supported_arch((maj, minr)):
@@ -459,8 +468,28 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
                     f"preflight failed: GPU {gid} has compute capability sm_{maj}{minr}; "
                     f"FITQ CUDA trellis encoders require NVIDIA Volta (sm_70), Turing (sm_75), or Ampere+ (sm_80+)"
                 )
+            selected_ccs.append((maj, minr))
         if selected:
             selected_arch = smi[selected[0]][1]
+            if len(selected_ccs) > 1 and raw_dtype_env in ("", "auto"):
+                has_sm7x = any(c[0] < 8 for c in selected_ccs)
+                has_sm8x = any(c[0] >= 8 for c in selected_ccs)
+                if has_sm7x and has_sm8x:
+                    raise QuantizeError(
+                        "preflight failed: mixed Volta/Turing (< sm_80) and Ampere+ (>= sm_80) GPUs select "
+                        "incompatible default compute dtypes (float16 vs bfloat16); set FITQ_COMPUTE_DTYPE=fp16 "
+                        "or FITQ_COMPUTE_DTYPE=fp32, or restrict --gpus to homogeneous architectures"
+                    )
+            if raw_dtype_env in ("bf16", "bfloat16"):
+                plan["compute_dtype"] = "torch.bfloat16"
+            elif raw_dtype_env in ("fp16", "float16", "half"):
+                plan["compute_dtype"] = "torch.float16"
+            elif raw_dtype_env in ("fp32", "float32", "float"):
+                plan["compute_dtype"] = "torch.float32"
+            else:
+                plan["compute_dtype"] = "torch.float16" if selected_arch[0] < 8 else "torch.bfloat16"
+    elif "compute_dtype" not in plan:
+        plan["compute_dtype"] = str(default_compute_dtype(stage_dev))
 
     try:
         plan["toolchain"] = _check_cuda_preflight(plan=plan, selected_arch=selected_arch)

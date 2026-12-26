@@ -230,6 +230,10 @@ def ldlq_plain_triton(
                 errors = E1_buf if i2 < n_in else W1_buf.view(-1)[:n_out * bw].view(n_out, bw)
                 ext.plain8_block(W_work, q.s, U, u8_dst, Q, errors, i1, i2, status)
             else:
+                if not _HAS_TRITON:
+                    raise RuntimeError(
+                        "ldlq_plain_triton: native fitq2_fast_cuda unavailable and Triton is not installed"
+                    )
                 W1_v = W1_buf[:, :bw]
                 W1_v.copy_(W_work[:, i1:i2])
                 U1_c = U[i1:i2, i1:i2].contiguous()

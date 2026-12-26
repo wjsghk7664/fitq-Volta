@@ -58,14 +58,20 @@ Additional engineering updates included:
 ### 1. Requirements & Install
 
 - **Python 3.10+** and **PyTorch 2.3+**.
-- **CUDA Toolkit:**
-  - **Volta (`sm_70`):** **CUDA Toolkit 12.4–12.9** (`nvcc` + `g++` + `ninja`) — *CUDA 13+ dropped offline compilation for `sm_70`*.
+- **CUDA Toolkit & PyTorch Wheel Compatibility:**
+  - **Volta (`sm_70`):** **CUDA Toolkit 12.4–12.9** (`nvcc` + `g++` + `ninja`) and a **`sm_70`-enabled PyTorch wheel** (e.g., PyTorch `2.6`–`2.10` `cu124`/`cu126`) — *CUDA 13+ dropped offline `sm_70` compilation, and PyTorch `2.11+` Linux PyPI CUDA wheels dropped `sm_70` support*.
   - **Turing (`sm_75`) & Ampere+ (`sm_80`–`sm_121`):** CUDA Toolkit `12.x`+.
   - **AMD ROCm / HIP** (Wave32 `RDNA3`/`RDNA4`) and **Apple Silicon (`Metal` MPS)** remain supported as upstream.
 
 ```bash
 git clone https://github.com/wjsghk7664/fitq-Volta.git
 cd fitq-Volta
+
+# Volta (V100, sm_70): install a sm_70-capable PyTorch wheel first (e.g. CUDA 12.6), then verify sm_70:
+pip install "torch>=2.6,<2.11" --index-url https://download.pytorch.org/whl/cu126
+python3 -c "import torch; archs = torch.cuda.get_arch_list(); print(archs); assert 'sm_70' in archs"
+
+# Install fitq-Volta (on Turing / Ampere+ you can start directly here):
 pip install -e ".[cuda]"
 
 # Optional: prebuild all 5 FITQ 2.0 CUDA extensions on a CPU build host
