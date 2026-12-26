@@ -17,3 +17,33 @@ Third-Party Attributions
   (https://github.com/mattbelli/ds41-flash-3x80gb, encode/fitq/).
 - Calibration and evaluation text provenance and third-party dataset notices
   are recorded in fitq/text/NOTICE.md.
+
+Fork Modifications (fitq-Volta — NVIDIA Volta sm_70 & Turing sm_75 Support for FITQ 2.0)
+---------------------------------------------------------------------------------------
+Copyright 2026 wjsghk7664 (https://github.com/wjsghk7664/fitq-Volta)
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This public fork is derived from Morrowmake/fitq v2.0.0 (Apache-2.0 for code;
+CC-BY-4.0 for unmodified FORMAT.md and vectors_v2/ as noted in LICENSE-CC-BY-4.0)
+and adds:
+- NVIDIA Volta (sm_70) and Turing (sm_75) warp-shuffle polyfills (`__shfl_xor_sync` /
+  `__shfl_sync`) for Ampere `redux.sync` intrinsics in `fitq/convert/enc/fitq2_common.cuh`
+  and the FITQ 2.0 CUDA encoders (`fitq2_viterbi.cu`, `fitq2_v4_fused.cu`,
+  `fitq2_v8_fused.cu`, `fitq2_v16_fused.cu`), guarded by `#if __CUDA_ARCH__ < 800`
+  so sm_80+ and HIP code generation remain unchanged.
+- Runtime opt-in shared-memory query and global candidate-scratch fallback for
+  64 KiB Turing (sm_75) exact/fallback kernels while keeping Volta (96 KiB) and
+  Ampere+ in-SMEM.
+- `sm_70` / `sm_75` support in `fitq/convert/runtime/build.py` (including
+  `-Wno-deprecated-gpu-targets` on `sm_70`) and `fitq/quantize.py` preflight, while
+  continuing to refuse Pascal (`sm_61`) and older.
+- Volta/Turing runtime compatibility helpers in `fitq/convert/runtime/compat.py`:
+  opt-in SMEM map (`96 KiB` / `64 KiB`), FP16 default compute dtype
+  (`FITQ_COMPUTE_DTYPE`), PyTorch `< 2.8` cuBLAS FP16->FP32 GEMM/BMM fallback,
+  Triton and `torch._grouped_mm` capability gates across conversion & `fitq heal`,
+  FP16 overflow guards in `capture_accel.py` / `hout_fast.py`, and Volta GPU FP64 vs
+  Turing CPU-BLAS FP64 Cholesky policy.
+- Generic top-level `layers.<l>.experts.*` / `router.*` parameter resolution in
+  `runner.py`, `hf_generic.py`, and `families/_common.py`.
+- Regression tests (`tests/test_volta_turing_sm7x.py`), archived `UPSTREAM_README.md`,
+  and 4-language READMEs (`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`).
