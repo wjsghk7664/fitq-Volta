@@ -94,8 +94,6 @@ def _power_cap_w(device) -> float | None:
     if getattr(torch.version, "hip", None):
         return None
     p = torch.cuda.get_device_properties(torch.device(device))
-    if getattr(p, "pci_domain_id", None) is None or getattr(p, "pci_bus_id", None) is None:
-        return None
     bus = f"{p.pci_domain_id:08x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0".upper()
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,power.limit", "--format=csv,noheader,nounits"],
@@ -124,11 +122,7 @@ class Clock:
         self.lock = Path(work) / "clock.lock"
         self.d = self._read() or dict(format=FORMAT, weights_packed=0, layers_done=0, complete=False, jobs=[])
         self.info = dict(info)
-        from fitq.site import SiteError, value
-        try:
-            site_name = value("name")
-        except SiteError:
-            site_name = "local"
+        site_name = os.environ.get("FITQ_SITE_NAME") or "local"
         self.t0 = t0
         self.job = dict(start=datetime.fromtimestamp(t0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), end=utc(),
                         host=platform.node(), pid=os.getpid(),

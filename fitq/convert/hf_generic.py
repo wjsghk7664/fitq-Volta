@@ -59,11 +59,14 @@ def discover_hf_classes(model_type: str, cfg: dict) -> tuple[str, dict, dict]:
     discovered_classes: dict[str, str | None] = {}
     discovered_routers: dict[str, str] = {}
     tc_r = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-    default_router_fn = (
-        "sigmoid_bias_group_topk_scaled"
-        if (tc_r.get("scoring_func") == "sigmoid" and tc_r.get("n_group"))
-        else "softmax_topk"
-    )
+    if tc_r.get("scoring_func") == "sigmoid":
+        default_router_fn = (
+            "sigmoid_bias_group_topk_scaled"
+            if (tc_r.get("n_group") or tc_r.get("routed_scaling_factor") is not None)
+            else "sigmoid_bias_topk"
+        )
+    else:
+        default_router_fn = "softmax_topk"
     for cand in cands:
         try_mod = f"transformers.models.{cand}.modeling_{cand}"
         try:
@@ -109,8 +112,8 @@ def discover_hf_classes(model_type: str, cfg: dict) -> tuple[str, dict, dict]:
             f"model_type {model_type!r}: cannot determine transformers layer/norm/rotary classes; "
             f"pass --model-settings FILE"
         )
-    if not discovered_routers and tc_r.get("scoring_func") == "sigmoid" and tc_r.get("n_group"):
-        discovered_routers[f"{stem}TopkRouter"] = "sigmoid_bias_group_topk_scaled"
+    if not discovered_routers and tc_r.get("scoring_func") == "sigmoid":
+        discovered_routers[f"{stem}TopkRouter"] = default_router_fn
     return mod_name, {
         "layer": f"{stem}DecoderLayer",
         "norm": f"{stem}RMSNorm",
@@ -199,6 +202,16 @@ def is_standard_hf_transformer(cfg: dict, tensor_names: list[str], model_type: s
     )
     if not has_dims:
         return False
+    raw_layer_types = tc.get("layer_types")
+    if isinstance(raw_layer_types, (list, tuple)) and raw_layer_types:
+        std_layer_types = frozenset({"full_attention", "sliding_attention", "attention"})
+        if any(not isinstance(lt, str) or lt not in std_layer_types for lt in raw_layer_types):
+            return False
+    if any(
+        any(s in n for s in (".linear_attn.", ".mamba.", ".ssm.", ".mixer.A_log"))
+        for n in tensor_names
+    ):
+        return False
     archs = cfg.get("architectures") or []
     is_causal_arch = any(
         isinstance(a, str) and (a.endswith("ForCausalLM") or a.endswith("ForConditionalGeneration"))
@@ -216,7 +229,7 @@ def is_standard_hf_transformer(cfg: dict, tensor_names: list[str], model_type: s
         )
         for n in tensor_names
     ) and any(
-        any(s in n for s in (".mlp.", ".block_sparse_moe.")) for n in tensor_names
+        any(s in n for s in (".mlp.", ".block_sparse_moe.", ".experts.")) for n in tensor_names
     )
     is_moe_cfg = any(
         isinstance(tc.get(k), int) and tc[k] > 1
@@ -247,6 +260,16 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
         prefix = "language_model.model."
     elif any(n.startswith("transformer.layers.") for n in tensor_names):
         prefix = "transformer."
+    if any(n == f"{prefix}norm.weight" for n in tensor_names):
+        final_norm_tensor = "norm.weight"
+    elif any(n == f"{prefix}ln_f.weight" for n in tensor_names):
+        final_norm_tensor = "ln_f.weight"
+    elif any(n == f"{prefix}final_layernorm.weight" for n in tensor_names):
+        final_norm_tensor = "final_layernorm.weight"
+    elif prefix == "transformer.":
+        final_norm_tensor = "ln_f.weight"
+    else:
+        final_norm_tensor = "norm.weight"
     head_tensor = (
         "language_model.lm_head.weight"
         if any(n == "language_model.lm_head.weight" for n in tensor_names)
@@ -275,8 +298,26 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
         ".self_attn.q_a_proj." in n or ".self_attn.kv_a_proj_with_mqa." in n for n in tensor_names
     )
     has_block_sparse = any(".block_sparse_moe." in n for n in tensor_names)
-    experts_mod = "block_sparse_moe.experts" if has_block_sparse else "mlp.experts"
-    router_mod = "block_sparse_moe.gate" if has_block_sparse else "mlp.gate"
+    has_top_experts = bool(
+        not has_block_sparse
+        and any(re.search(r"\.layers\.\d+\.experts\.", n) for n in tensor_names)
+        and not any(".mlp.experts." in n for n in tensor_names)
+    )
+    has_top_router = bool(
+        not has_block_sparse
+        and any(re.search(r"\.layers\.\d+\.router\.", n) for n in tensor_names)
+        and not any(".mlp.gate." in n for n in tensor_names)
+    )
+    experts_mod = (
+        "block_sparse_moe.experts"
+        if has_block_sparse
+        else ("experts" if has_top_experts else "mlp.experts")
+    )
+    router_mod = (
+        "block_sparse_moe.gate"
+        if has_block_sparse
+        else ("router" if has_top_router else "mlp.gate")
+    )
     exp_esc = re.escape(experts_mod)
     rtr_esc = re.escape(router_mod)
 
@@ -305,7 +346,7 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
             {"role": "experts", "match": rf"{{layer}}{exp_esc}\.\d+\.(w1|w2|w3|gate_proj|up_proj|down_proj)\.weight$", "kind": "packed"},
             {"role": "experts", "match": rf"{{layer}}{exp_esc}\.(gate_up_proj|down_proj|w13_weight|w2_weight)$", "kind": "packed"},
             {"role": "shared", "match": r"{layer}mlp\.shared_expert[s]?\.(gate|up|down)_proj\.weight$", "kind": "packed"},
-            {"role": "router", "match": rf"{{layer}}({rtr_esc}|mlp\.shared_expert_gate)\.(weight|bias|e_score_correction_bias)$", "kind": "exact"},
+            {"role": "router", "match": rf"{{layer}}({rtr_esc}|mlp\.shared_expert_gate)\.(proj\.weight|scale|per_expert_scale|weight|bias|e_score_correction_bias)$", "kind": "exact"},
         ])
     roles.extend([
         {"role": "mtp", "match": r"^(language_model\.)?mtp\.|{layer}(eh_proj|enorm|hnorm|shared_head)\.", "kind": "exact"},
@@ -319,7 +360,7 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
             "kind": "exact",
         },
         {"role": "exact_misc", "match": r"{layer}.*\.bias$", "kind": "exact"},
-        {"role": "norms", "match": r"{prefix}.*(norm|layernorm)\.weight$", "kind": "exact"},
+        {"role": "norms", "match": r"{prefix}(.*(norm|layernorm)|ln_f)\.weight$", "kind": "exact"},
         {"role": "exact_misc", "match": r"{prefix}.*\.bias$", "kind": "exact"},
         {"role": "embedding", "match": r"{prefix}embed_tokens\.weight$", "kind": "int8row"},
         {"role": "head", "match": r"^(language_model\.)?lm_head\.weight$", "kind": "plain8"},
@@ -356,9 +397,17 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
     if not has_gate_up_fused:
         engine_groups.append(["mlp.gate_proj", "mlp.up_proj"])
     if is_moe:
-        if any(".mlp.shared_experts." in n for n in tensor_names):
+        has_shared_plural = any(".mlp.shared_experts." in n for n in tensor_names)
+        has_shared_single = any(".mlp.shared_expert." in n for n in tensor_names)
+        if has_shared_plural:
             engine_groups.append(["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"])
-        else:
+        elif has_shared_single or (
+            not tensor_names
+            and any(
+                isinstance(tc.get(k), int) and tc[k] > 0
+                for k in ("n_shared_experts", "num_shared_experts", "shared_expert_intermediate_size")
+            )
+        ):
             engine_groups.append(["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"])
 
     budget_groups = {
@@ -412,7 +461,7 @@ def generic_hf_settings(model_type: str, cfg: dict | None = None, model_dir=None
             "routers": tf_routers,
             **arch_extra,
             "embedding": "embed_tokens.weight",
-            "final_norm": "norm.weight",
+            "final_norm": final_norm_tensor,
             "head": head_tensor,
             "drafting": None,
             "no_grad_linears": [],

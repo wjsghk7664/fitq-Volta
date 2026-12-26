@@ -45,14 +45,25 @@ class DecoderArch(FamilyAdapter):
     def new_layer(self, l: int) -> nn.Module:
         return self.Layer(self.tc, l)
 
-    def read_layer(self, l: int, pool=None) -> dict:
-        raw = super().read_layer(l, pool)
+    def read_layer(
+        self,
+        l: int,
+        pool=None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+    ) -> dict:
+        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
+        shared_ex = raw.pop("_shared_experts", None)
         preserve = (
             frozenset(getattr(self, "expert_source_names", self.expert_tensor_names)(""))
-            if getattr(self, "expert_source", "copy") == "mmap"
+            if (not skip_routed_experts and getattr(self, "expert_source", "copy") == "mmap")
             else frozenset()
         )
-        return apply_checkpoint_transforms(raw, self.st, l, preserve_mmap_names=preserve)
+        out = apply_checkpoint_transforms(raw, self.st, l, preserve_mmap_names=preserve)
+        if shared_ex is not None:
+            out["_shared_experts"] = shared_ex
+        return out
 
     def layer_kwargs(self, B: int, S: int) -> dict:
         """Per-layer-type kwargs constructed via transformers' mask and rotary helpers."""
@@ -73,9 +84,8 @@ class DecoderArch(FamilyAdapter):
                         f"mask function {fn_name!r} not found in {self.M.__name__} or transformers.masking_utils"
                     ) from None
 
-            from fitq.convert.runtime.compat import call_causal_mask_fn
             masks = {
-                t: call_causal_mask_fn(_mask_fn(fn), **mk)
+                t: _mask_fn(fn)(**mk)
                 for t, fn in self.st.arch["layer_types"].items()
                 if t in needed_types
             }

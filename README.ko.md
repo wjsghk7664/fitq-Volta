@@ -1,227 +1,169 @@
-# fitq-Volta
+# fitq-Volta (Volta `sm_70` 및 Turing `sm_75`용 FITQ 2.0)
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">
-  <a href="#tesla-v100-sm_70-빠른-시작"><img src="https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg" alt="Target Volta sm_70" /></a>
-  <a href="#tesla-v100-sm_70-실측-벤치마크"><img src="https://img.shields.io/badge/FP16%20HMMA-8.9x%20SYRK%20%7C%204.5x%20Forward-2563EB.svg" alt="FP16 HMMA Speedup" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0%20%2B%20CC--BY--4.0-yellow.svg" alt="License" /></a>
+  <a href="#volta-sm_70-및-turing-sm_75-추가-지원-사항"><img src="https://img.shields.io/badge/Target-Volta%20sm__70%20%7C%20Turing%20sm__75%20%7C%20sm__80%2B-76B900.svg" alt="지원 아키텍처" /></a>
+  <a href="FORMAT.md"><img src="https://img.shields.io/badge/FITQ%202.0%20Spec-CC%20BY%204.0-2563EB.svg" alt="FITQ 2.0 규격" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Code%20License-Apache--2.0-yellow.svg" alt="Apache-2.0 라이선스" /></a>
 </p>
 
-**[`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)의 NVIDIA Volta (`sm_70` / Tesla V100 16 GB · 32 GB) 포크**입니다.
+**[`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) v2.0의 NVIDIA Volta (`sm_70`: Tesla V100 16 GB / 32 GB) 및 Turing (`sm_75`: RTX 20xx, T4, Quadro RTX 6000 / 8000) 포트**입니다. **100% FITQ 2.0 포맷 규격 준수**, **21개 모델 패밀리 플러그인(내장 프로파일 30개)**, `+0 B` 힐링(`fitq heal`), `--personalize`는 물론 업스트림의 NVIDIA `sm_80`–`sm_121`, AMD ROCm/HIP (`RDNA3`/`RDNA4` Wave32), Apple Silicon (`Metal` MPS) 지원을 그대로 유지합니다.
 
-Tesla V100에서 **FP16 HMMA 텐서 코어 가속**(에뮬레이션 BF16 대비 Gram/SYRK 최대 **8.9×**, Forward/Capture **3.8×~4.5×**)과 **품질 저하 0**으로 **100% 비트 일치 FITQ 1.0** 체크포인트를 생성합니다.
-
-**빠른 이동:** [빠른 시작](#tesla-v100-sm_70-빠른-시작) · [왜 `fitq-Volta`인가?](#왜-fitq-volta인가) · [V100 실측 벤치마크](#tesla-v100-sm_70-실측-벤치마크) · [업스트림 동기화 (`v1.0.5+`)](#업스트림-동기화-morrowmakefitq-v103--v105) · [검증](#규격-준수-및-검증) · [라이선스 · 출처](#라이선스-및-출처-고지)
+**바로가기:** [빠른 시작](#빠른-시작) · [Volta & Turing 포트 상세](#volta-sm_70-및-turing-sm_75-추가-지원-사항) · [지원 모델 아키텍처](#지원-모델-아키텍처) · [검증 및 6-아키텍처 컴파일 감사](#검증-및-6-아키텍처-컴파일-감사) · [레거시 FITQ 1.0](#레거시-fitq-10) · [라이선스 및 출처 표기](#라이선스-및-출처-표기)
 
 > [!NOTE]
 > **업스트림 출처 및 라이선스 고지**
 >
-> - 본 저장소는 [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq)(`Copyright 2026 Morrowmake`)의 퍼블릭 포크입니다.
->
-> - 원본 FITQ 1.0 설계, 코드북, 검증기 및 변환 코드는 [**Apache-2.0**](LICENSE) 하에 **Morrowmake**에 귀속됩니다([NOTICE](NOTICE), [CITATION.cff](CITATION.cff), [UPSTREAM_README.md](UPSTREAM_README.md)).
->
-> - [`FORMAT.md`](FORMAT.md)와 [`vectors/`](vectors/)는 **수정 없이** [**CC-BY-4.0**](LICENSE-CC-BY-4.0)을 유지하며, Volta (`sm_70`) 수정 사항도 [**Apache-2.0**](LICENSE)으로 배포됩니다.
+> - [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq) (`Copyright 2026 Morrowmake`)의 공개 포크입니다.
+> - 원본 FITQ 2.0 포맷 설계, 코드북, C99/Python 참조 검증기, 양자화기 및 모델 패밀리 플러그인의 저작권은 **Morrowmake**와 업스트림 기여자(T.J. Purtell / `@tpurtell` 및 [`NOTICE`](NOTICE), [`CITATION.cff`](CITATION.cff), [`UPSTREAM_README.md`](UPSTREAM_README.md)에 명시된 모든 기여자)에게 있습니다.
+> - [`FORMAT.md`](FORMAT.md)와 [`vectors_v2/`](vectors_v2/)는 [**CC BY 4.0**](LICENSE-CC-BY-4.0) 하에 **원본 그대로 수정 없이 유지**되며, 모든 Volta (`sm_70`) 및 Turing (`sm_75`) 코드 수정 사항은 [**Apache-2.0**](LICENSE)으로 배포됩니다.
 
 ---
 
-## Tesla V100 (`sm_70`) 빠른 시작
+## FITQ 2.0 개요
 
-### 1. 요구 사양
+이 저장소는 업스트림의 두 핵심 구성 요소를 포맷 의미 변경 없이 그대로 유지합니다:
 
-- **CUDA Toolkit 12.4 – 12.9** (`nvcc` + `g++` + `ninja`) — 6개 `sm_70` `.so` 확장 빌드용 *(CUDA 13+에서 `sm_70` 제거)*.
-- **PyTorch 2.3+** (`PyTorch 2.6.0+cu124`, Python 3.12, `transformers 4.57.3` 및 `5.x` 검증 완료).
-- **양자화 서버에 컴파일러가 없다면?** 동일한 `(torch, cuda, python)` 환경에서 `torch_ext/`를 한 번 빌드해 `fitq/convert/torch_ext/`에 복사하면 `prebuilt_complete()`가 감지되어 **`nvcc` 없이 실행**됩니다.
+1. **FITQ 2.0 가중치 포맷 ([`FORMAT.md`](FORMAT.md), [`check_spec_20.py`](check_spec_20.py), [`reader2/`](reader2/), [`vectors_v2/`](vectors_v2/)):** 엔진 비종속적 오픈 `version = 2` 규격(`CC BY 4.0`)으로, 통합 15-코드 혼합 정밀도 사다리(`0.50–6.00 bpw` + `8-bit`: `fq0p5`..`fq6`, `plain8`, `int8row`, `packedrow`, `exact`, `signs`), 네이티브 `INT8` 행렬 연산기용 룩업 테이블 없는 32비트 정수 디코딩(`uint8` 직접 출력), 블록-128 동적 `INT8` 활성화(`A8`), 무조건 FP32 행 스케일(`s_row`), 표준 Hugging Face 샤드 `safetensors` + 정규 `fitq_manifest.json`(`input_major` 타일 배치, `256`바이트 텐서 정렬, `16 KiB` 샤드 패딩)을 제공합니다.
+2. **`fitq` 참조 양자화기 ([`fitq/`](fitq/), [`SKILL.md`](SKILL.md), [`docs/CONVERTING.md`](docs/CONVERTING.md)):** 1-Backward-Pass Fisher 민감도 + 융합 양면 `H_out`, `--fast-conversion`, `--personalize` (`fitq collect`), `+0 B` forward-KL 행 스케일 힐링(`fitq heal` / `--heal`), 투기적 드래프터 변환(`fitq drafter`), 암호학적 크래시 재개, `fitq verify`, `fitq eval`, `fitq eval-compare`를 포함하는 오픈소스(`Apache-2.0`) 종단간 파이프라인입니다.
 
-### 2. 설치 및 `sm_70` 커널 사전 빌드
+---
+
+## Volta (`sm_70`) 및 Turing (`sm_75`) 추가 지원 사항
+
+업스트림 `Morrowmake/fitq` v2.0은 CUDA 실행을 Ampere 이상(`sm_80+`)으로 제한합니다. 이 포트는 `sm_80+`, ROCm/HIP, Metal MPS 코드 경로를 건드리지 않으면서 `sm_70`과 `sm_75`를 완전 지원합니다:
+
+| 영역 | Volta (`sm_70`, V100) | Turing (`sm_75`, RTX 20xx / T4 / RTX 6000) | Ampere+ (`sm_80`–`sm_121`) |
+| :--- | :--- | :--- | :--- |
+| **워프 리덕션 (`fitq2_common.cuh`)** | `__shfl_xor_sync` / `__shfl_sync` 폴리필 (`__CUDA_ARCH__ < 800`) | `__shfl_xor_sync` / `__shfl_sync` 폴리필 (`__CUDA_ARCH__ < 800`) | 네이티브 `redux.sync` (`__reduce_*_sync`, 변경 없음) |
+| **동적 공유 메모리 (SMEM)** | `96 KiB` opt-in (`98,304 B`): 참조/폴백 커널 4종 모두 SMEM 내부 실행 (`86,080`–`93,248 B`) | `64 KiB` opt-in (`65,536 B`): 고속 커널은 `<= 40,704 B` SMEM 유지; 정확/폴백 커널은 후보 스크래치를 전역 워크스페이스로 자동 전환 (`20,544`–`27,712 B` SMEM) | `99`–`228 KiB` opt-in: SMEM 내부 실행 (변경 없음) |
+| **FP64 촐레스키 (`cholesky.py`)** | `1/2` 속도 FP64: GPU FP64 유지 | `1/32` 속도 FP64: `D >= 4096` 대형 밀집 헤시안은 CPU-BLAS FP64 프리페치 자동 사용 (소형/MoE는 GPU 유지) | `1/2` 속도(`sm_80/90/100`)는 GPU; `1/64` 속도(`sm_86/89/120/121`)는 CPU 프리페치 |
+| **기본 연산 정밀도 (`compat.py`)** | `torch.float16` (네이티브 HMMA FP16 Tensor Core; `FITQ_COMPUTE_DTYPE`으로 재정의 가능) | `torch.float16` (네이티브 HMMA FP16 Tensor Core; `FITQ_COMPUTE_DTYPE`으로 재정의 가능) | `torch.bfloat16` (변경 없음) |
+| **PyTorch `< 2.8` FP16→FP32 GEMM** | `mm_f32` / `bmm_f32` 내 `cublasGemmEx` / `cublasGemmStridedBatchedEx` HMMA 경로 | `mm_f32` / `bmm_f32` 내 `cublasGemmEx` / `cublasGemmStridedBatchedEx` HMMA 경로 | `torch.mm(..., out_dtype=fp32)` / cuBLAS |
+| **Triton / `grouped_mm` 가드** | 자동 비활성화 (`supports_triton_cuda=False`, `supports_grouped_mm=False`); cuBLAS, `fitq2_fast_cuda`, 정확 PyTorch 폴백으로 라우팅 | 자동 비활성화 (`supports_triton_cuda=False`, `supports_grouped_mm=False`); cuBLAS, `fitq2_fast_cuda`, 정확 PyTorch 폴백으로 라우팅 | 업스트림과 동일하게 활성화 |
+| **FP16 오버플로 가드 (`capture_accel.py`)** | 배치 0에서 오버플로 발생 시 해당 레이어를 FP32로 자동 승격 (`FITQ_SM7X_FP16_GUARD`) | 배치 0에서 오버플로 발생 시 해당 레이어를 FP32로 자동 승격 (`FITQ_SM7X_FP16_GUARD`) | 해당 없음 (기본 BF16) |
+
+함께 반영된 추가 엔지니어링 개선 사항:
+- 5개 FITQ 2.0 CUDA 확장(`fitq2_enc`, `fitq2_v4_fused`, `fitq2_v8_fused`, `fitq2_v16_fused`, `fitq2_fast_cuda`) 모두가 `build.py` 및 `quantize.py` 사전 점검에서 `sm_70`과 `sm_75`를 허용하며, Pascal (`sm_61`) 이하는 계속 명시적으로 거부합니다.
+- `fitq/heal/kernels.py`에서 `< sm_80` 장치의 `tl.bfloat16` Triton 커널 및 `torch._grouped_mm` 호출을 가드해, `fitq heal`이 Volta/Turing에서도 정확한 PyTorch/cuBLAS 경로로 안전하게 폴백합니다.
+- `fitq/convert/runner.py` 및 `fitq/convert/hf_generic.py`에 최상위 `layers.<l>.experts.*` / `layers.<l>.router.*` 범용 파라미터 해석 및 자동 감지 로직을 반영했습니다.
+
+---
+
+## 빠른 시작
+
+### 1. 요구 사항 및 설치
+
+- **Python 3.10+** 및 **PyTorch 2.3+**.
+- **CUDA Toolkit 및 PyTorch 휠 호환성:**
+  - **Volta (`sm_70`):** **CUDA Toolkit 12.4–12.9** (`nvcc` + `g++` + `ninja`) 및 **`sm_70` 지원 PyTorch 휠**(예: PyTorch `2.6`–`2.10` `cu124`/`cu126`) — *CUDA 13+부터 `sm_70` 오프라인 컴파일이 제거되었으며, PyTorch `2.11+` Linux PyPI CUDA 휠에서도 `sm_70` 지원이 제외되었습니다*.
+  - **Turing (`sm_75`) 및 Ampere+ (`sm_80`–`sm_121`):** CUDA Toolkit `12.x`+.
+  - **AMD ROCm / HIP** (Wave32 `RDNA3`/`RDNA4`) 및 **Apple Silicon (`Metal` MPS)** 역시 업스트림과 동일하게 지원합니다.
 
 ```bash
 git clone https://github.com/wjsghk7664/fitq-Volta.git
 cd fitq-Volta
+
+# Volta (V100, sm_70): sm_70 지원 PyTorch 휠(예: CUDA 12.6)을 먼저 설치하고 sm_70 포함 여부를 확인:
+pip install "torch>=2.6,<2.11" --index-url https://download.pytorch.org/whl/cu126
+python3 -c "import torch; archs = torch.cuda.get_arch_list(); print(archs); assert 'sm_70' in archs"
+
+# fitq-Volta 설치 (Turing / Ampere+ 환경에서는 이 단계부터 바로 시작 가능):
 pip install -e ".[cuda]"
 
-# 6개 sm_70 CUDA 트렐리스 확장 사전 빌드 (빌드 호스트에서 CUDA_VISIBLE_DEVICES="" 가능)
-TORCH_CUDA_ARCH_LIST="7.0" python3 -m fitq.convert.runtime.build --arch sm_70
+# 선택 사항: CPU 빌드 호스트에서 5개 FITQ 2.0 CUDA 확장을 사전 빌드
+CUDA_VISIBLE_DEVICES="" python3 -m fitq.convert.runtime.build --arch sm_70   # Volta (V100)
+CUDA_VISIBLE_DEVICES="" python3 -m fitq.convert.runtime.build --arch sm_75   # Turing (RTX 20xx / T4 / RTX 6000)
 ```
 
-### 3. 권장 V100 양자화 프리셋
-
-> [!IMPORTANT]
-> **단일 GPU 최고 품질을 위한 `--single-node` 필수 안내 (`v1.0.5+`)**
->
-> 업스트림 `6d336d2`부터 기본값이 **범용 멀티노드 TP**(`rot_in <= 128`)로 변경되었습니다.
-
-| 타깃 서빙 환경 | 플래그 | 회전 차원 (`rot_in`) | 권장 용도 |
-| :--- | :--- | :--- | :--- |
-| **단일 GPU** *(RTX 30/40/50, 1× V100, `AmpereXceed-Dense` / `VoltaXceed-Dense` / `BlackwellXceed-Dense`)* | **`--single-node`** | **제한 없음 (`512` / `4096`)** | **단일 카드 서빙 강력 권장** — 이상치 분산 극대화 및 더 낮은 KL/PPL |
-| **멀티 GPU 텐서 병렬** *(`--tp 2 / 4 / 8`)* | *(기본값)* | TP 분할 축 `<= 128` | 결과 `.fitq`를 여러 GPU에 TP로 분할 서빙할 때 필요 |
+### 2. 변환, 힐링, 검증 및 평가
 
 ```bash
-# 1. Fast 프리셋 — 단일 GPU 최고 회전 품질 (--single-node + 퓨전 keep512)
-FITQ_SYRK=torch python3 -m fitq quantize \
-  --model Qwen/Qwen3-8B --bpw 4.0 --single-node \
-  --quality fast --effort keep512 --calib-rows 64 --seq-len 1024 \
-  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-8B-FITQ-4.0bpw
+# 1. GPU, RAM, /dev/shm 및 디스크 점검 (CPU 전용)
+fitq probe
 
-# 2. Standard 프리셋 — 단일 GPU (양방향 H_out + 1x; --keep-work로 calib/hout 캐시 가능)
-FITQ_SYRK=torch python3 -m fitq quantize \
-  --model Qwen/Qwen3-8B --bpw 4.0 --single-node \
-  --quality standard \
-  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-8B-FITQ-4.0bpw-std
+# 2. FITQ 2.0 비트레이트 메뉴 및 메모리 사용량 미리보기 (헤더만 읽음)
+fitq plan Qwen/Qwen3-8B
+fitq plan Qwen/Qwen3-30B-A3B --size 14G
 
-# 3. Max 품질 프리셋 — 단일 GPU (<= 3.0 bpw 또는 MoE 최적: KL 민감도 + H_out + 2x)
-FITQ_SYRK=torch python3 -m fitq quantize \
-  --model Qwen/Qwen3-30B-A3B --vram 24GiB --context 32k --single-node \
-  --quality max \
-  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-30B-A3B-FITQ-24G
+# 3. 종단간 변환 (기본 범용 멀티노드 TP; 단일 GPU 무제한 회전은 --single-node 추가)
+fitq convert Qwen/Qwen3-8B ./Qwen3-8B-FITQ-3.5bpw --bpw 3.5
 
-# 4. 멀티 GPU TP 서빙용 (--tp 2/4/8): --single-node 생략 (128-wide 범용 TP 기본값)
-FITQ_SYRK=torch python3 -m fitq quantize \
-  --model Qwen/Qwen3-30B-A3B --bpw 4.0 \
-  --quality max \
-  --gpus 0,1,2 --work /dev/shm/fitq-work --out ./Qwen3-30B-A3B-FITQ-TP
+# 빠른 변환 (경량 128x2 융합 Fisher + 양면 H_out)
+fitq convert /models/My-MoE ./My-MoE-FITQ-14G --size 14G --fast-conversion -y
+
+# 개인화 양자화 + 단독 또는 통합 +0 B 힐링
+fitq collect -o sessions.jsonl
+fitq convert /models/My-MoE ./My-MoE-FITQ-3.2bpw --bpw 3.2 --personalize sessions.jsonl --heal -y
+fitq heal /models/My-MoE ./My-MoE-FITQ-2.5bpw --in-place
+
+# 4. 무결성 검증 및 품질 평가
+fitq verify ./Qwen3-8B-FITQ-3.5bpw
+fitq eval Qwen/Qwen3-8B ./Qwen3-8B-FITQ-3.5bpw --gpus auto --out ./eval_report.json
+fitq eval-compare ./eval_a.json ./eval_b.json --out ./compare.json
 ```
 
-### 4. `fitq-Volta` 전용 환경 변수
+### 3. `sm_70` / `sm_75` 주요 환경 변수
 
-| 환경 변수 | 기본값 | 설명 |
+| 변수 | 기본값 | 설명 |
 | :--- | :--- | :--- |
-| `FITQ_COMPUTE_DTYPE` | `auto` | Volta `sm_70`에서 `torch.float16`, `sm_80+`에서 `torch.bfloat16` 자동 선택(`fp16`/`fp32`/`bf16` 지정 가능). |
-| `FITQ_SYRK` | *(자동)* | Triton/gcc 없는 V100에서 `FITQ_SYRK=torch` 지정 시 Gram 행렬을 `compat.mm_f32`(~103 TFLOPS)로 직결. |
-| `FITQ_DENSE_LEGACY_SHARDS` | `0` | `1` 설정 시 멀티 GPU Dense LPT 빈패킹을 끄고 업스트림 샤딩으로 폴백. |
+| `FITQ_COMPUTE_DTYPE` | `auto` | Volta (`sm_70`) 및 Turing (`sm_75`)에서는 `torch.float16`, `sm_80+` / ROCm / CPU에서는 `torch.bfloat16` 선택 (`fp16` / `fp32` / `bf16`으로 재정의 가능). |
+| `FITQ_CHOLESKY_DEVICE` | `auto` | Volta (`sm_70`, `1/2` FP64)는 GPU FP64 유지; Turing (`sm_75`, `1/32` FP64) 및 `1/64` FP64 소비자 GPU에서는 `D >= 4096`에 CPU-BLAS FP64 프리페치 활성화 (`gpu` / `cpu`로 재정의 가능). |
+| `FITQ_SYRK` | `auto` | `< sm_80`에서 Triton SYRK를 자동 비활성화하고 cuBLAS / `compat.mm_f32`로 라우팅 (`torch` / `triton`으로 재정의 가능). |
 
 ---
 
-## 왜 `fitq-Volta`인가?
+## 지원 모델 아키텍처
 
-업스트림 `Morrowmake/fitq`는 NVIDIA Ampere+ (`sm_80+`)와 `torch.bfloat16`을 전제로 합니다.
+업스트림 FITQ 2.0의 **21개 모델 패밀리 플러그인**과 **30개 내장 프로파일** 전체, 그리고 무설정 Hugging Face 밀집/MoE 자동 감지를 모두 유지합니다:
 
-1. **`sm_70` 차단**: 6개 CUDA 인코더가 Ampere 전용 `redux.sync` 명령(`__reduce_*_sync`)을 사용하고, 런타임 가드가 `major < 8`을 거부합니다.
-2. **V100 `BF16` 9.2× 성능 저하**: Volta는 BF16 텐서 코어가 없어 `torch.bfloat16`이 **`10.75 TFLOPS`** 소프트웨어 에뮬레이션으로 떨어집니다.
-   - 네이티브 FP16 HMMA **`99.20 TFLOPS`**, FP32 `14.32 TFLOPS`와 대비됩니다.
-3. **PyTorch `< 2.7` / `transformers 4.x` 호환성 공백**: 기존 V100 서버(`PyTorch 2.6 + CUDA 12.4`, `transformers 4.x`)에는 주요 API가 누락되어 있습니다.
-   - `shared_memory_per_block_optin`(96 KiB), `pci_domain_id`, `torch.mm(..., out_dtype=fp32)` 및 `transformers 5.x` 마스크 API.
-
-`fitq-Volta`는 **`sm_80+` 동작을 100% 그대로 유지**하면서 위 3가지를 해결하고 **19개 공식 테스트 벡터와 0비트 차이로 일치**합니다.
+- **표준 HF 밀집 & MoE (무설정):** `llama`, `qwen2`, `qwen3`, `qwen3_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v2`/`v3` 및 표준 `transformers` CausalLM 체크포인트(커스텀 모델링 코드는 `--trust-remote-code` 전달).
+- **30개 내장 JSON 프로파일 (`fitq/format/models/`):**
+  `deepseek_v41`, `deepseek_v4_pro`, `ergo`, `ernie55_flash`, `gemma`, `glm5`, `glm5_next`, `glm_loop`, `hy_v4_flash`, `hy_v4_vl`, `inkling2_loop`, `inkling2_small`, `kimi_k3`, `kolibri1`, `ling3`, `llama`, `mimo_v2`, `minimax_m3`, `mistral_large4`, `mixtral`, `muse_glimmer`, `muse_spark`, `nanbeige43_33b`, `olmoe`, `phi3`, `qwen3_5`, `qwen3_5_moe`, `qwen3_8_27b`, `qwen4_exp`, `step5`.
 
 ---
 
-## Tesla V100 (`sm_70`) 실측 벤치마크
+## 검증 및 6-아키텍처 컴파일 감사
 
-### 1. 저수준 GEMM / Gram (`SYRK`) 처리량 (`V100-SXM2-16GB`, `32768 × 4096`)
-
-| 연산 / 데이터 타입 | 지연 시간 | 처리량 | FP32 대비 최대 상대오차 | BF16 대비 가속 |
-| :--- | ---: | ---: | ---: | ---: |
-| `torch` `BF16` (`X.T @ X`, V100 에뮬레이션) | 94.97 ms | 11.58 TFLOPS | — | 1.0× |
-| `torch` `FP32` (`X.T @ X`) | 76.67 ms | 14.34 TFLOPS | 0 | 1.24× |
-| **`fitq-Volta` `compat.mm_f32` (`cublasGemmEx` FP16→FP32)** | **10.70 ms** | **102.77 TFLOPS** | **`2.98e-6`** | **8.87×** |
-
-### 2. 엔드투엔드 변환 속도 및 품질 (`Qwen3-0.6B` @ 4.0 bpw, 1× V100, 정확 FP32 `fitq eval`)
-
-| 구성 (`1× V100`, `/dev/shm`) | `sens` | `H_out` | `capture` | `packing` | 총 시간 | `KL_mean` ↓ | `Top-1` ↑ | `Top-5` ↑ | `HC_flip` ↓ | `PPL` (`6.906`) | `verify` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 업스트림 `BF16` `standard` | — | 233s | 219s | 281s | **840s (14.0분)** | 0.04525 | 90.21% | 99.77% | 0.046% | 7.132 (+3.26%) | PASS |
-| **`fitq-Volta` `FP16` `standard`** | — | **112s** | **58s** | 253s | **~510s (8.5분)** | 0.04649 | 90.09% | **99.77%** | **0.046%** | **7.134 (+3.29%)** | PASS |
-| **`fitq-Volta` `FP16` `standard` (캐시)** | — | **0s** | 60s | 217s | **339s (5.6분)** | *(3.5 bpw)* | *(3.5 bpw)* | *(3.5 bpw)* | *(3.5 bpw)* | *(3.5 bpw)* | PASS |
-| **`fitq-Volta` `FP16` `max` (`2x`)** | 334s | 216s | 115s | 243s | **1100s (18.3분)** | **0.04372** | **90.84%** | **99.82%** | 0.069% | **7.132 (+3.27%)** | PASS |
-| **`fitq-Volta` `FP16` `fast keep512`** | — | 0s | **19s** | **119s** | **208s (3.5분)** | 0.05477 | 89.60% | 99.59% | 0.115% | 7.184 (+4.02%) | PASS |
-| `fitq-Volta` `FP16` `fast 1x` (`K=1024`) | — | 0s | 60s | 190s | 320s (5.3분) | 0.05560 | 89.81% | 99.67% | 0.023% | 7.212 (+4.42%) | PASS |
-
-- **동일한 품질**: `BF16` vs `FP16` `standard`는 `Top-5`(`99.77%`), `HC_flip`(`0.046%`), `PPL`(`Δ=+0.002`)이 사실상 동일합니다.
-  - `H_out` **4.5×**, `capture` **3.8×** 가속(`8B–70B`에서는 **5×~8×**).
-- **`--quality fast`에는 반드시 `--effort keep512` 사용**: `K >= 512`에서 퓨전 커널이 활성화되어 `keep256` 대비 **14% 더 빠르고 KL도 우수**(`0.05477` vs `0.05756`).
-- **무오류 검증**: 절단 재실행 `0건`, 19/19 골든 벡터 일치, FP16 오버플로 `0건`(자동 FP32 승격 가드 포함).
-
-### 3. Volta 무스필 커널 & `3× V100` Dense 멀티 GPU (`Qwen3-4B-Instruct-2507`)
-
-#### A. 무스필 `pmsplit_sm12x` (`NT=512, MIN_BLKS=2`, 96 KiB SMEM, 0비트 오차)
-
-| 코드 / 노력도 | 배치 `B` | 업스트림 `sm_70` | **`fitq-Volta` 무스필** | 가속폭 | 오차 |
-| :--- | ---: | ---: | ---: | ---: | :---: |
-| `t4 keep512` (`K=512`) | `320` | 4.55 M w/s | **6.38 M w/s** | **+40.2%** | `0` |
-| `t4 keep512` (`K=512`) | `1216` | 4.96 M w/s | **6.22 M w/s** | **+25.4%** | `0` |
-| `t4 1x` (`K=1024`) | `608` | 3.48 M w/s | **4.07 M w/s** | **+17.0%** | `0` |
-| `t5 keep512` (`K=512`) | `1216` | 4.72 M w/s | **5.99 M w/s** | **+26.9%** | `0` |
-
-#### B. `3× V100` Dense 모델 변환 (`fitq verify PASS`)
-
-| 모드 / 범위 | `1× V100` | 최적화 전 `3×` | **`fitq-Volta` `3×` (LPT + 제로카피 리드)** | 정상상태 / 층 | `1×` 대비 품질차 |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **`fast keep512`** (`6L / 0.606B`) | 211.6s (`33.0s/L`) | 137.4s (`1.54×`) | **99.3s (`13.0s/L`, `2.54×`)** | **13.0s** (`8.8/8.4/8.0s`) | `max|Δ| = 6.7e-7` |
-| **`standard 1x`** (`3L / 0.303B`) | 201.9s (`55–58s/L`) | — | **114.7s (`28–30s/L`, `~2.0×`)** | **28–30s** (`18.4/21.0/20.2s`) | `max|Δ| = 1.17e-9` |
-
-### 4. `v1.0.5+` Tesla V100-SXM2-16GB 실기 검증 (`Qwen3-0.6B` @ 4.0 bpw)
-
-업스트림 60개 커밋(`v1.0.5+` / `6d336d2`) 병합 직후 `6× Tesla V100-SXM2-16GB` (`CUDA 12.8`, `PyTorch 2.6.0+cu124`)에서 실측한 결과입니다:
-
-- **측정 설정**: `--quality fast --effort keep512 --calib-rows 64 --seq-len 1024`, 정확 FP32 `fitq eval` A8 (24문서×1024토큰).
-
-| 구성 (`Qwen3-0.6B` @ 4.0 bpw) | 변환 시간 | 네이티브 TP / `rot_in` | `KL_mean` ↓ | `KL_macro` ↓ | `최악 행 KL` ↓ | `Top-1` ↑ | `PPL` (`5.157`) | `verify` |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| `1× V100` (`--single-node`) | **182.6s** *(기존 v1.0.2 `208s` 대비 **−12.2%**)* | `TP=1` (`1024:169, 2048:28`) | — | — | — | — | — | PASS |
-| **`3× V100` (`--single-node`)** | **116.1s** *(`1×` 대비 **1.57×**)* | `TP=1` (`1024:169, 2048:28`) | **0.05030** *(**−8.1%**)* | **0.04424** | **0.10950** *(**−15.2%**)* | **90.45%** | **5.362 (+3.97%)** | PASS |
-| `3× V100` *(기본 TP)* | **110.9s** | `TP=1,2,4,8` (`128:56, 1024:141`) | 0.05474 | 0.04787 | 0.12920 | 90.04% | 5.368 (+4.10%) | PASS |
-| `6× V100` (`--single-node`) | **110.3s** *(`1×` 대비 **1.66×**)* | `TP=1` (`1024:169, 2048:28`) | — | — | — | — | — | PASS |
-
-- **FITQ 1.0 전체 7개 코드 (`t2`~`t6`)**:
-  - `generic` 레퍼런스 및 신설 퓨전 `encode_ldlq_fused`(`encode_tiles_ldlq` + 1-sync `status_acc`) 모두 **0-bit exact (`0.0e+00` 오차)** 확인.
-  - 단위 분산 기준 처리량: 기본 `keep`에서 `1.51~4.72 M w/s`.
-- **배치 FP64 Cholesky 역행렬 (`64 × 256×256`)**:
-  - `35.67 ms → 16.37 ms` (**2.18× 가속**, `rtol ≤ 1e-12` PASS).
-  - `nvcc` 미설치 V100 호스트에서 `prebuilt_complete((7, 0))` 무컴파일 로드 실증 완료.
-
----
-
-## 업스트림 동기화 (`Morrowmake/fitq` `v1.0.3` – `v1.0.5+`)
-
-Volta `sm_70` 최적화를 100% 유지하면서 `Morrowmake/fitq` **최신 60개 커밋**(`v1.0.2` → `v1.0.5+` / `6d336d2`)을 모두 병합했습니다.
-
-- **16 GiB VRAM 및 메모리 안정화**:
-  - 16 GiB 변환 가드, FP64 PSD 3× VRAM 스파이크 제거(`7ebb1fd`), 라이브 VRAM Cholesky + `--max-host-ram`.
-  - 배치 FP64 Cholesky 역행렬(`cc33ee1`), `/dev/shm` 유령 PID 정리(`c2a26e1`), `--expert-source mmap`.
-- **고속 퓨전 커널 & 멀티 백엔드**:
-  - 7개 코드 전량 퓨전 `16×16` LDLQ(`sm_70` 해금), SyAv + SM120/121 `t2`/`t3`.
-  - 원격 CUDA/MPS 인코딩(`remote_pmsplit.py` `sm_70` 워커 지원), Apple Metal MPS, AMD ROCm/HIP Wave32.
-- **캘리브레이션 · 모델 · 도구**:
-  - `--pack-mode single-doc` 기본값, `conv1d` 경계 마스킹, `fitq self-calib`, `Tencent Hy4-Flash`.
-  - 비대칭 `--vram` & PP 플래너, `--table`, `--role-widths`, `--sim-tp`, `--dump-flips`, 중복 검사.
-  - 범용 TP 기본값과 단일 GPU용 `--single-node` 옵션.
-
-<details>
-<summary><b>업스트림 (<code>6d336d2</code>) 대비 파일별 변경 요약</b></summary>
-
-| 파일 | 변경 내용 | `sm_80+` / ROCm / MPS 영향 |
-| :--- | :--- | :--- |
-| `fitq/convert/enc/{pm_viterbi,pmfast32,syav_fused,pmsplit,pmsplit_q2_fused,pmsplit_sm12x}.cu` | `__CUDA_ARCH__ < 800`용 `__shfl_xor_sync` 기반 `__reduce_*_sync` 폴리필 | **없음** (`sm_80+` 및 HIP 제외) |
-| `fitq/convert/runtime/build.py`, `fitq/convert/enc/{pmvit,remote_pmsplit}.py`, `fitq/quantize.py` | `(7, 0): "sm70"` 로컬/원격 퓨전 커널 해금 및 `prebuilt_complete()` 추가 | 하위 호환 |
-| `fitq/convert/runtime/compat.py` | Volta `98304` opt-in SMEM, `default_compute_dtype()`, `cublasGemmEx` FP16→FP32, `call_causal_mask_fn()` | `sm_80+` 무변경 (`bf16`) |
-| `fitq/convert/families/*.py`, `fitq/convert/runtime/clock.py` | 이식성 연산 dtype, 마스크 헬퍼 및 PyTorch `< 2.7` `pci_domain_id` 가드 | `sm_80+` 무변경 |
-| `fitq/convert/{hout,ends,a8,driver}.py` | Volta `(7, 0)` 네이티브 FP16 텐서 코어 경로(`<= 60000` 자동 FP32 승격 가드) | `sm_80+` 무변경 |
-| `fitq/convert/enc/pmsplit_sm12x.cu` | `cc_major == 7` 무스필 `NT=512, MIN_BLKS=2` 디스패치(+17~40%, 0비트 오차) + `encode_tiles_ldlq` | **없음** (`cc_major == 7` 전용) |
-| `fitq/convert/{layer,driver_workers,driver,runner}.py`, `capshard.py` | 멀티 GPU Dense LPT 빈패킹, 제로카피 Lead Bin 0 예약, 인플레이스 `finalize_accum`, 20 ms 폴링, 16 GB GC 가드 | 멀티 GPU 균형 개선(1-GPU 및 `>= 48 GB` 무변경) |
-
-</details>
-
----
-
-## 규격 준수 및 검증
+### 1. FITQ 2.0 포맷 규격 적합성 (CPU 전용)
 
 ```bash
-# 19개 공식 FITQ 1.0 규격 벡터 검증 (CPU 전용)
-python3 reader2/fitq_golden.py --vectors FORMAT.md --check vectors/EXPECTED.json
-
-# 변환된 체크포인트 무결성 검증
-python3 -m fitq verify ./your-model-FITQ
+python3 check_spec_20.py                                # PASS: 19개 벡터 + signed-i8 + A8 타이 + Container v2
+python3 check_spec_20.py --plant-fault                  # RED (rc=1): fq5p5/256 1비트 주입 오류 정상 검출
+python3 reader2/fitq_read.py --check vectors_v2/EXPECTED.json  # PASS: 샤드 33/33 + 단일 33/33, 실패 0건
+python3 reader2/fitq_golden.py --e2e-256x512            # PASS: 15/15 코드 검증 완료, 실패 0건
 ```
+
+### 2. 6-아키텍처 `nvcc` 컴파일 및 `ptxas` 스필 감사 (`CUDA 12.9 V12.9.86`)
+
+**5개 FITQ 2.0 CUDA 확장 × 6개 아키텍처(총 30/30 빌드)** 모두 **오류 0건, 경고 0건**으로 컴파일되었습니다 (`-O3 -std=c++17` + PyTorch `COMMON_NVCC_FLAGS`, `sm_120`의 `v8`/`v16`에 `-DFITQ2_SM12X`, `sm_70`에 `-Wno-deprecated-gpu-targets` 적용):
+
+| 확장 모듈 | `sm_70` (Volta) | `sm_75` (Turing) | `sm_80` (Ampere) | `sm_86` (Ampere) | `sm_89` (Ada) | `sm_120` (Blackwell) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`fitq2_enc`** (`fitq2_viterbi.cu`, 3개 함수) | OK · 104 reg · **0/0 B spill** · 0 warn | OK · 62 reg · **0/0 B spill** · 0 warn | OK · 48 reg · **0/0 B spill** · 0 warn | OK · 48 reg · **0/0 B spill** · 0 warn | OK · 48 reg · **0/0 B spill** · 0 warn | OK · 46 reg · 8/4 B spill · 0 warn |
+| **`fitq2_fast_cuda`** (35개 함수) | OK · 48 reg · **0/0 B spill** · 0 warn | OK · 66 reg · **0/0 B spill** · 0 warn | OK · 48 reg · **0/0 B spill** · 0 warn | OK · 48 reg · **0/0 B spill** · 0 warn | OK · 48 reg · **0/0 B spill** · 0 warn | OK · 60 reg · **0/0 B spill** · 0 warn |
+| **`fitq2_v4_fused`** (39개 함수) | OK · 80 reg · 48/104 B spill · 0 warn | OK · 64 reg · 24/56 B spill · 0 warn | OK · 64 reg · 32/56 B spill · 0 warn | OK · 64 reg · 24/56 B spill · 0 warn | OK · 64 reg · 24/56 B spill · 0 warn | OK · 64 reg · 32/52 B spill · 0 warn |
+| **`fitq2_v8_fused`** (19개 함수) | OK · 128 reg · 280/504 B spill · 0 warn | OK · 128 reg · 244/460 B spill · 0 warn | OK · 128 reg · 68/112 B spill · 0 warn | OK · 128 reg · 68/112 B spill · 0 warn | OK · 128 reg · 68/112 B spill · 0 warn | OK · 127 reg · 20/36 B spill · 0 warn |
+| **`fitq2_v16_fused`** (9개 함수) | OK · 119 reg · 64/104 B spill · 0 warn | OK · 80 reg · 32/72 B spill · 0 warn | OK · 80 reg · 32/72 B spill · 0 warn | OK · 80 reg · 32/72 B spill · 0 warn | OK · 80 reg · 32/72 B spill · 0 warn | OK · 80 reg · 52/64 B spill · 0 warn |
+
+*(참고: 위 표는 6개 대상 아키텍처에 대한 정적 `nvcc`/`ptxas` 컴파일 및 레지스터/스필 감사 결과입니다. 실제 `sm_70` 및 `sm_75` 하드웨어에서의 종단간 FITQ 2.0 런타임 처리량 벤치마크는 아직 미측정 상태이며, 실측 확보 후 별도로 공개할 예정입니다.)*
 
 ---
 
-## 라이선스 및 출처 고지
+## 레거시 FITQ 1.0
 
-- **소프트웨어 · 변환기 · CUDA 인코더 (`fitq/`, `reader2/`, `check_spec.py`, Volta 수정분):** [Apache License 2.0](LICENSE)
-  - 원작 `Copyright 2026 Morrowmake`; Volta 포크 `Copyright 2026 wjsghk7664`.
-- **FITQ 1.0 포맷 명세 (`FORMAT.md`) 및 테스트 벡터 (`vectors/`):** [CC-BY-4.0](LICENSE-CC-BY-4.0) — `Copyright 2026 Morrowmake`.
-- **내장 캘리브레이션/평가 텍스트 (`fitq/text/*.jsonl.gz`):** 서드파티 오픈 데이터셋 — [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) 참고.
-- **출처 및 업스트림 기여자:** [`NOTICE`](NOTICE), [`CHANGELOG.md`](CHANGELOG.md), [`CITATION.cff`](CITATION.cff), [`UPSTREAM_README.md`](UPSTREAM_README.md) (Apache-2.0 §4(d)).
+레거시 **FITQ 1.0** 체크포인트(`.fitq` v1 포맷, `q1`–`q5` 코드)가 필요한 경우 **`v1-maintenance`** 브랜치(또는 업스트림 [`Morrowmake/fitq` `v1`](https://github.com/Morrowmake/fitq/tree/v1))를 참조하세요. `v1-maintenance` 브랜치에는 FITQ 1.0 Volta `sm_70` 변환기와 백포트된 MoE 경로 해석 및 저장된 `hout` 프루닝 보호 수정 사항이 유지됩니다.
+
+---
+
+## 라이선스 및 출처 표기
+
+- **FITQ 2.0 포맷 규격 (`FORMAT.md`) 및 적합성 벡터 (`vectors_v2/`):** [CC BY 4.0](LICENSE-CC-BY-4.0), `Copyright 2026 Morrowmake` (원본 무수정).
+- **참조 양자화기 (`fitq/`), C99 검증기 (`check_spec_20.py`), `SKILL.md`, `reader2/`:** [Apache-2.0](LICENSE), `Copyright 2026 Morrowmake`; Volta (`sm_70`) 및 Turing (`sm_75`) 수정 사항 역시 [Apache-2.0](LICENSE).
+- **내장 기본 코퍼스 (`fitq/text/*.jsonl.gz`):** 전체 출처 및 서드파티 데이터셋 고지는 [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md)에 기록되어 있습니다.
+- **업스트림 원본 문서:** [`UPSTREAM_README.md`](UPSTREAM_README.md), [`NOTICE`](NOTICE), [`CITATION.cff`](CITATION.cff).
+
+> `Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq), Apache-2.0 / CC-BY-4.0.`

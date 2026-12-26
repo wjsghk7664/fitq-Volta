@@ -35,8 +35,7 @@ class Qwen35Arch(DecoderArch):
             pos = torch.arange(S, device=self.dev).view(1, 1, -1).expand(4, B, -1)
             text_pos, pos3 = pos[0], pos[1:]
             mk = dict(config=self.tc, inputs_embeds=x, attention_mask=None, past_key_values=None, position_ids=text_pos)
-            from fitq.convert.runtime.compat import call_causal_mask_fn
-            masks = {t: call_causal_mask_fn(getattr(self.M, fn), **mk) for t, fn in self.st.arch["layer_types"].items()}
+            masks = {t: getattr(self.M, fn)(**mk) for t, fn in self.st.arch["layer_types"].items()}
             pe = self.rotary(x, pos3)
             self._kw = {
                 key: {
@@ -111,7 +110,8 @@ class Qwen35Arch(DecoderArch):
             ex.forward = grouped_experts_forward.__get__(ex)
             if offload_names:
                 self._mark_offloaded_experts(ex, chunk_size)
-            pin_router(self.router(m.layers[0]), self.st.arch["routers"])
+            if self.st.arch.get("routers"):
+                pin_router(self.router(m.layers[0]), self.st.arch["routers"])
         return m
 
     def run_mtp(self, m, h_final: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:

@@ -2,17 +2,20 @@
 # Copyright 2026 Morrowmake
 """CUDA extensions of the converter: one loader for every kernel source, no fallbacks.
 
-Each extension is built from its source file in this package for the architecture of the device it runs on: sm_80
+Each extension is built from its source file in this package for the architecture of the device it runs on: sm_70
+(Tesla V100 / Volta) into `<package>/torch_ext/<name>-<sha12>-<recipe>-sm70/` (module `<name>_sm70`), sm_75
+(Turing: RTX 20xx / T4 / RTX 6000) into `...-sm75/` (module `<name>_sm75`), sm_80
 (CMP 170HX = GA100, A100) into `<package>/torch_ext/<name>-<sha12>-<recipe>/`, sm_90 (H100 / H200) into
 `<package>/torch_ext/<name>-<sha12>-<recipe>-sm90/` (module `<name>_sm90`), and sm_100 (B200) into
 `<package>/torch_ext/<name>-<sha12>-<recipe>-sm100/` (module `<name>_sm100`), where sha12 is the sha256 of the source (an
 edited kernel can never be picked up under an old build: kernel-review 11) and recipe the sha256 of the build flags (a
 changed flag set rebuilds too: `recipe()`). Same sources and flags for all; the kernels size their shared-memory
-layouts from the device's opt-in limit at run time (163 KB on GA100, 227 KB on H100 / B200), with the same stored states by
+layouts from the device's opt-in limit at run time (96 KiB on Volta, 64 KiB on Turing with global candidate-scratch
+fallback, 163 KiB on GA100, 227 KiB on H100 / B200), with the same stored states by
 design. A failed build or an unsupported device architecture is a hard error. Prebuild on the CPU before any
 GPU job:
   CUDA_VISIBLE_DEVICES= python -m fitq.convert.runtime.build                 # sm_80 (the default without a visible card)
-  CUDA_VISIBLE_DEVICES= python -m fitq.convert.runtime.build --arch sm_90    # or sm_100 / all
+  CUDA_VISIBLE_DEVICES= python -m fitq.convert.runtime.build --arch sm_70    # or sm_75 / sm_90 / sm_100 / all
 
 Neutral compiled-in paths: the host compiler maps
 $HOME, the base Python, the venv, torch, the CUDA home and this package to /home, /python, /venv, /torch, /cuda and
@@ -31,22 +34,30 @@ The sha256 of every kernel source is part of the file signature (`sources()`).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 HERE = Path(__file__).resolve().parents[1]
-# Well-known compute capabilities -> build suffix ("": sm_80 original names); any major >= 8 is also accepted dynamically.
-# FITQ_SM70_PATCHED
+# Well-known compute capabilities -> build suffix ("": sm_80 original names); Volta (7,0), Turing (7,5), and any major >= 8 are accepted.
 ARCHS = {
     (7, 0): "sm70",
+    (7, 5): "sm75",
     (8, 0): "",
     (8, 6): "sm86",
     (8, 9): "sm89",
@@ -57,25 +68,32 @@ ARCHS = {
 ARCH_NAMES = {f"sm_{maj}{min_}": (maj, min_) for maj, min_ in ARCHS}
 _SM_RE = re.compile(r"^sm_(\d+)(\d)$")
 KERNELS = {   # name -> source (relative to the package), extra flags
-    "hx_pmvit": ("enc/pm_viterbi.cu", []),
-    "hx_pmfast32": ("enc/pmfast32.cu", []),
-    "hx_pmsplit": ("enc/pmsplit.cu", []),
-    "hx_syav_fused": ("enc/syav_fused.cu", []),
-    "hx_pmsplit_q2_fused": ("enc/pmsplit_q2_fused.cu", []),
+    "fitq2_enc": ("enc/fitq2_viterbi.cu", []),
+    "fitq2_v16_fused": ("enc/fitq2_v16_fused.cu", []),
+    "fitq2_v8_fused": ("enc/fitq2_v8_fused.cu", []),
+    "fitq2_v4_fused": ("enc/fitq2_v4_fused.cu", []),
+    "fitq2_fast_cuda": ("enc/fitq2_fast_cuda.cu", []),
 }
-# NVIDIA-only >64 KiB SMEM fused kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
-CUDA_ONLY_KERNELS = frozenset({"hx_syav_fused", "hx_pmsplit_q2_fused"})
-# Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
-# pre-Ampere architectures never build, load or sign them.
-ARCH_KERNELS = {
-    "hx_pmsplit_sm12x": (
-        "enc/pmsplit_sm12x.cu",
-        [],
-        ((7, 0), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)),
-    ),
+# Shared CUDA/HIP headers included by kernel sources; hashed into build cache keys and sources().
+EXTRA_DEPS: dict[str, tuple[str, ...]] = {
+    "fitq2_enc": ("enc/fitq2_common.cuh",),
+    "fitq2_v16_fused": ("enc/fitq2_common.cuh", "enc/fitq2_v16_sm12x.cuh"),
+    "fitq2_v8_fused": ("enc/fitq2_common.cuh", "enc/fitq2_v8_sm12x.cuh"),
+    "fitq2_v4_fused": ("enc/fitq2_common.cuh",),
+    "fitq2_fast_cuda": ("enc/fitq2_common.cuh",),
 }
+# Kernels with their own search kernels for sm_120 / sm_121, selected by -DFITQ2_SM12X (`flags`).
+SM12X_KERNELS: frozenset[str] = frozenset({"fitq2_v16_fused", "fitq2_v8_fused"})
+# NVIDIA-only kernels (not ported to AMD ROCm / HIP).
+# All 4 core FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean.
+CUDA_ONLY_KERNELS: frozenset[str] = frozenset({
+    "fitq2_fast_cuda",
+})
+# Kernels scoped by compute capability (currently none; kept empty for API compatibility).
+ARCH_KERNELS: dict = {}
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
+_KEY_LOCKS: dict[tuple[str, tuple], threading.Lock] = {}
 STAMP = "BUILT.json"
 NVCC = ["-O3"]   # every kernel: + -arch=sm_XX, the prefix map (host compiler), its own flags
 # compiled-in path roots -> neutral prefixes (prefix_map())
@@ -89,11 +107,13 @@ def sha(path: Path) -> str:
 
 def kernel_entry(name: str) -> tuple:
     """(source, extra flags) of kernel `name` (KERNELS or ARCH_KERNELS)."""
-    return KERNELS[name] if name in KERNELS else ARCH_KERNELS[name][:2]
+    if name in KERNELS:
+        return KERNELS[name]
+    return ARCH_KERNELS[name][:2]
 
 
 def runtime_kernels() -> list[str]:
-    """Names of KERNELS supported on the active backend (filters CUDA-only fused kernels on HIP)."""
+    """Names of KERNELS supported on the active backend (filters CUDA-only kernels on HIP)."""
     if is_hip():
         return [n for n in KERNELS if n not in CUDA_ONLY_KERNELS]
     return list(KERNELS)
@@ -104,25 +124,42 @@ def arch_kernels(arch: tuple) -> list:
     if is_hip():
         return []
     t = tuple(arch)
-    return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs or (n == "hx_pmsplit_sm12x" and is_supported_arch(t))]
+    return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs]
+
+
+def kernel_sha(name: str) -> str:
+    """Combined sha256 of kernel `name`'s primary source and all declared header dependencies."""
+    src = kernel_entry(name)[0]
+    deps = EXTRA_DEPS.get(name, ())
+    if not deps:
+        return sha(HERE / src)
+    h = hashlib.sha256()
+    for rel in (src, *deps):
+        data = (HERE / rel).read_bytes()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(len(data)).encode("ascii"))
+        h.update(b"\0")
+        h.update(data)
+    return h.hexdigest()
 
 
 def sources() -> dict:
-    """{kernel name: sha256 of its source} (recorded in every output): every kernel of KERNELS, plus the visible
-    card's ARCH_KERNELS (they encode there)."""
-    out = {n: sha(HERE / src) for n, (src, _) in KERNELS.items()}
+    """{kernel name: sha256 of its source + header deps} (recorded in every output): every kernel of KERNELS,
+    plus the visible card's ARCH_KERNELS (if any)."""
+    out = {n: kernel_sha(n) for n in KERNELS}
     if torch.cuda.is_available():
-        out.update({n: sha(HERE / ARCH_KERNELS[n][0]) for n in arch_kernels(device_arch())})
+        out.update({n: kernel_sha(n) for n in arch_kernels(device_arch())})
     return out
 
 
 def is_supported_arch(arch: tuple[int, int]) -> bool:
-    """Return True for any Ampere or newer CUDA compute capability (major >= 8)."""
+    """Return True for Volta (sm_70), Turing (sm_75), or any Ampere+ CUDA compute capability (major >= 8)."""
     return (
         isinstance(arch, tuple)
         and len(arch) == 2
         and all(isinstance(x, int) and not isinstance(x, bool) for x in arch)
-        and (arch == (7, 0) or (arch[0] >= 8 and 0 <= arch[1] <= 9))
+        and (arch in ((7, 0), (7, 5)) or (arch[0] >= 8 and 0 <= arch[1] <= 9))
     )
 
 
@@ -162,30 +199,37 @@ def arch_suffix(arch: tuple[int, int]) -> str:
     arch = tuple(arch)
     if not is_supported_arch(arch):
         raise RuntimeError(
-            f"unsupported CUDA compute capability {arch}: FITQ kernels require Volta (sm_70) or Ampere+ (sm_80+, major >= 8)"
+            f"unsupported CUDA compute capability {arch}: FITQ kernels require Volta (sm_70), Turing (sm_75), "
+            f"or Ampere+ (sm_80+, major >= 8)"
         )
     return ARCHS.get(arch, f"sm{arch[0]}{arch[1]}")
 
 
 def parse_arch(spec: str) -> tuple[int, int]:
-    """Parse an arch string like 'sm_86', 'sm_89', 'sm_120' into (major, minor)."""
+    """Parse an arch string like 'sm_70', 'sm_75', 'sm_86', 'sm_89', 'sm_120' into (major, minor)."""
     if spec in ARCH_NAMES:
         return ARCH_NAMES[spec]
     m = _SM_RE.fullmatch(spec)
     if not m:
-        raise ValueError(f"invalid architecture {spec!r}: expected sm_<major><minor> (e.g. sm_80, sm_86, sm_89, sm_90, sm_120)")
+        raise ValueError(
+            f"invalid architecture {spec!r}: expected sm_<major><minor> "
+            f"(e.g. sm_70, sm_75, sm_80, sm_86, sm_89, sm_90, sm_120)"
+        )
     arch = (int(m.group(1)), int(m.group(2)))
     if not is_supported_arch(arch):
-        raise ValueError(f"unsupported architecture {spec!r}: FITQ requires Volta (sm_70) or Ampere+ (sm_80+, major >= 8)")
+        raise ValueError(
+            f"unsupported architecture {spec!r}: FITQ requires Volta (sm_70), Turing (sm_75), or Ampere+ (sm_80+)"
+        )
     return arch
 
 
 def device_arch() -> tuple:
-    """The visible card's compute capability (sm_80 without one: CPU prebuild default); unsupported arches are refused."""
+    """The visible card's compute capability (sm_80 without one: CPU prebuild default); pre-Volta is refused."""
     cc = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else (8, 0)
     if not is_supported_arch(cc):
         raise RuntimeError(
-            f"device capability {cc}: FITQ converter kernels require Volta (sm_70) or Ampere+ (sm_80+, major >= 8)"
+            f"device capability {cc}: FITQ converter kernels require Volta (sm_70), Turing (sm_75), "
+            f"or Ampere+ (sm_80+, compute capability >= 8.0)"
         )
     return cc
 
@@ -237,14 +281,6 @@ def cuda_home() -> str:
     if default_cuda.is_dir():
         os.environ["CUDA_HOME"] = str(default_cuda)
         return str(default_cuda)
-    try:
-        from fitq.site import SiteError, value
-        site_home = value("cuda_home")
-        if site_home:
-            os.environ["CUDA_HOME"] = str(site_home)
-            return str(site_home)
-    except (ImportError, SiteError):
-        pass
     raise RuntimeError(
         "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
     )
@@ -297,7 +333,9 @@ def flags(name: str, arch: tuple, pmap: list) -> tuple:
     host = [f"-ffile-prefix-map={old}={new}" for old, new in pmap]
     if is_hip():
         return host, [*NVCC, f"--offload-arch={rocm_arch()}", *host, *kernel_entry(name)[1]]
-    return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *(x for h in host for x in ("-Xcompiler", h)),
+    sm12x = ["-DFITQ2_SM12X"] if name in SM12X_KERNELS and tuple(arch) in ((12, 0), (12, 1)) else []
+    dep_warn = ["-Wno-deprecated-gpu-targets"] if tuple(arch) == (7, 0) else []
+    return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *dep_warn, *sm12x, *(x for h in host for x in ("-Xcompiler", h)),
                   *kernel_entry(name)[1]]
 
 
@@ -312,10 +350,13 @@ def cache_root() -> Path:
     """Writable cache root for JIT-compiled CUDA extensions (never attempts to write into read-only site-packages).
 
     Precedence:
-      1. ``$FITQ_CACHE_DIR/torch_ext``
-      2. ``$TORCH_EXTENSIONS_DIR/fitq``
-      3. ``~/.cache/fitq/torch_ext``
+      1. ``$FITQ_BUILD_DIR``
+      2. ``$FITQ_CACHE_DIR/torch_ext``
+      3. ``$TORCH_EXTENSIONS_DIR/fitq``
+      4. ``~/.cache/fitq/torch_ext``
     """
+    if os.environ.get("FITQ_BUILD_DIR"):
+        return Path(os.environ["FITQ_BUILD_DIR"]).expanduser()
     if os.environ.get("FITQ_CACHE_DIR"):
         return Path(os.environ["FITQ_CACHE_DIR"]).expanduser() / "torch_ext"
     if os.environ.get("TORCH_EXTENSIONS_DIR"):
@@ -342,29 +383,12 @@ def build_dir(name: str, arch: tuple = (8, 0)) -> Path:
     """
     arch = tuple(arch)
     suffix = arch_suffix(arch)
-    leaf = f"{name}-{sha(HERE / kernel_entry(name)[0])[:12]}-{recipe(name, arch)}" + (f"-{suffix}" if suffix else "")
+    leaf = f"{name}-{kernel_sha(name)[:12]}-{recipe(name, arch)}" + (f"-{suffix}" if suffix else "")
     prebuilt = HERE / "torch_ext" / leaf
     mod = f"{name}_{suffix}" if suffix else name
     if (prebuilt / f"{mod}.so").is_file() and _stamp_matches(prebuilt / STAMP):
         return prebuilt
     return cache_root() / leaf
-
-
-def prebuilt_complete(arch: tuple[int, int] | None = None) -> bool:
-    """True when every required CUDA/HIP extension for ``arch`` has a matching prebuilt ``.so`` and ``BUILT.json``."""
-    try:
-        target = device_arch() if arch is None else tuple(arch)
-        if not is_hip() and not is_supported_arch(target):
-            return False
-        suffix = arch_suffix(target)
-        for name in (*runtime_kernels(), *arch_kernels(target)):
-            mod = f"{name}_{suffix}" if suffix else name
-            bd = build_dir(name, target)
-            if not ((bd / f"{mod}.so").is_file() and _stamp_matches(bd / STAMP)):
-                return False
-        return True
-    except Exception:
-        return False
 
 
 def stamp() -> dict:
@@ -376,7 +400,116 @@ def stamp() -> dict:
     return out
 
 
-def load(name: str, arch: tuple | None = None):
+def cuda_fast_ops(device: torch.device):
+    """Load the FITQ 2.0 NVIDIA CUDA fast-path kernels (V=4 decode, plain8 LDLQ & refit) on sm_70/sm_75/sm_80+."""
+    if device.type != "cuda" or is_hip():
+        return None
+    arch = torch.cuda.get_device_capability(device)
+    if not is_supported_arch(arch):
+        return None
+    with torch.cuda.device(device):
+        return load("fitq2_fast_cuda")
+
+
+def prebuilt_decoder(device):
+    """Return a matching byte decoder without compiling anything during evaluation."""
+    if device.type != "cuda" or is_hip() or not is_supported_arch(torch.cuda.get_device_capability(device)):
+        return None
+    with torch.cuda.device(device):
+        return load("fitq2_enc", prebuilt_only=True)
+
+
+def _key_lock(name: str, arch: tuple) -> threading.Lock:
+    with _LOAD_LOCK:
+        lk = _KEY_LOCKS.get((name, arch))
+        if lk is None:
+            lk = _KEY_LOCKS[(name, arch)] = threading.Lock()
+        return lk
+
+
+def is_built(name: str, arch: tuple | None = None) -> bool:
+    """Return True when extension ``name`` already has a matching ``.so`` and ``BUILT.json`` on disk."""
+    dev = device_arch() if arch is None else tuple(arch)
+    suffix = arch_suffix(dev)
+    mod = f"{name}_{suffix}" if suffix else name
+    bdir = build_dir(name, dev)
+    return (bdir / f"{mod}.so").is_file() and _stamp_matches(bdir / STAMP)
+
+
+def missing_kernels(names: list[str] | None = None, arch: tuple | None = None) -> list[str]:
+    """Return the subset of ``names`` (default: all runtime+arch kernels) lacking a matching prebuilt ``.so``."""
+    target_arch = device_arch() if arch is None else tuple(arch)
+    cand = list(names) if names is not None else [*runtime_kernels(), *arch_kernels(target_arch)]
+    return [n for n in cand if not is_built(n, target_arch)]
+
+
+def prebuild_missing(
+    names: list[str] | None = None,
+    arch: tuple | None = None,
+    *,
+    max_workers: int | None = None,
+    log=None,
+) -> list[str]:
+    """Compile any missing CUDA/HIP extensions in parallel subprocesses (no-op when cache is warm)."""
+    target_arch = device_arch() if arch is None else tuple(arch)
+    todo = missing_kernels(names, target_arch)
+    if not todo:
+        return []
+    arch_arg = f"sm_{target_arch[0]}{target_arch[1]}"
+    if log is not None:
+        log(f"cuda extensions: prebuilding {len(todo)} missing kernel(s) in parallel ({', '.join(todo)})")
+    workers = min(len(todo), max(1, int(max_workers) if max_workers is not None else min(4, os.cpu_count() or 1)))
+
+    def _build_one(kname: str) -> str:
+        cmd = [sys.executable, "-m", "fitq.convert.runtime.build", "--arch", arch_arg, "--only", kname]
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()[-400:]
+            raise RuntimeError(f"prebuild of {kname} ({arch_arg}) failed (rc={res.returncode}): {err}")
+        return kname
+
+    if workers <= 1:
+        return [_build_one(n) for n in todo]
+    built: list[str] = []
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fitq-nvcc") as ex:
+        futs = [ex.submit(_build_one, n) for n in todo]
+        for fut in as_completed(futs):
+            built.append(fut.result())
+    return built
+
+
+def start_background_prebuild(dev: torch.device | str | None, *, log=None) -> threading.Thread | None:
+    """Kick off parallel background compilation of missing CUDA/HIP extensions (returns None if warm/disabled)."""
+    raw = os.environ.get("FITQ_PREBUILD_CUDA_EXT", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return None
+    if dev is None:
+        return None
+    dev_t = torch.device(dev)
+    if dev_t.type != "cuda" or not torch.cuda.is_available():
+        return None
+    arch = torch.cuda.get_device_capability(dev_t)
+    if not is_supported_arch(arch):
+        return None
+    todo = missing_kernels(arch=arch)
+    if not todo:
+        return None
+
+    def _runner() -> None:
+        try:
+            prebuild_missing(todo, arch, log=log)
+        except Exception as exc:
+            if log is not None:
+                log(f"cuda extensions: background prebuild warning ({exc}); workers will retry on demand")
+
+    t = threading.Thread(target=_runner, name="fitq-ext-prewarm", daemon=True)
+    t.start()
+    return t
+
+
+def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
     """The compiled extension `name` for `arch` (default: the visible device's): a prebuilt one (its .so and a
     BUILT.json equal to `stamp()`) is imported directly, otherwise built first; errors are raised, never swallowed.
     A visible card must match `arch`."""
@@ -388,7 +521,8 @@ def load(name: str, arch: tuple | None = None):
     arch = dev if arch is None else tuple(arch)
     if not is_supported_arch(arch):
         raise RuntimeError(
-            f"{name}: architecture {arch}, FITQ converter kernels require Volta (sm_70) or Ampere+ (sm_80+, major >= 8)"
+            f"{name}: architecture {arch}, FITQ converter kernels require Volta (sm_70), Turing (sm_75), "
+            f"or Ampere+ (sm_80+, major >= 8)"
         )
     if torch.cuda.is_available() and arch != dev:
         raise RuntimeError(f"{name}: build for sm_{arch[0]}{arch[1]} requested on a device of capability {dev}")
@@ -396,7 +530,7 @@ def load(name: str, arch: tuple | None = None):
         raise RuntimeError(f"{name}: a kernel of {ARCH_KERNELS[name][2]} only, requested for sm_{arch[0]}{arch[1]}")
     if (name, arch) in _LOADED:
         return _LOADED[name, arch]
-    with _LOAD_LOCK:
+    with _key_lock(name, arch):
         if (name, arch) in _LOADED:
             return _LOADED[name, arch]
         src = kernel_entry(name)[0]
@@ -414,9 +548,12 @@ def load(name: str, arch: tuple | None = None):
 
         if so.is_file() and _stamp_matches(st):
             ext = _import_so()
-            _LOADED[name, arch] = ext
+            with _LOAD_LOCK:
+                _LOADED[name, arch] = ext
             return ext
 
+        if prebuilt_only:
+            return None
         build.mkdir(parents=True, exist_ok=True)
         lock_path = build / ".build.lock"
         # M4: Inter-process flock prevents multi-GPU cold-start processes from racing on nvcc/ninja in build_dir!
@@ -426,32 +563,34 @@ def load(name: str, arch: tuple | None = None):
             try:
                 if so.is_file() and _stamp_matches(st):
                     ext = _import_so()
-                    _LOADED[name, arch] = ext
+                    with _LOAD_LOCK:
+                        _LOADED[name, arch] = ext
                     return ext
                 from torch.utils import cpp_extension
 
-                if is_hip():
-                    cpp_extension.ROCM_HOME = cuda_home()
-                else:
-                    cpp_extension.CUDA_HOME = cuda_home()
-                path_parts = os.environ.get("PATH", "").split(":")
-                bindir = str(Path(sys.executable).parent)
-                if bindir and bindir not in path_parts:
-                    path_parts.insert(0, bindir)
-                try:
-                    import ninja as _ninja  # type: ignore
-                    nb = getattr(_ninja, "BIN_DIR", None)
-                    if nb and str(nb) not in path_parts:
-                        path_parts.insert(0, str(nb))
-                except Exception:
-                    pass
-                os.environ["PATH"] = ":".join(p for p in path_parts if p)
-                host, cuda = flags(name, arch, prefix_map())
-                extra_includes = rocm_extra_includes() if is_hip() else []
-                if extra_includes:
-                    # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
-                    existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
-                    os.environ["CPATH"] = os.pathsep.join([*extra_includes, *(p for p in existing if p not in extra_includes)])
+                with _LOAD_LOCK:
+                    if is_hip():
+                        cpp_extension.ROCM_HOME = cuda_home()
+                    else:
+                        cpp_extension.CUDA_HOME = cuda_home()
+                    path_parts = os.environ.get("PATH", "").split(":")
+                    bindir = str(Path(sys.executable).parent)
+                    if bindir and bindir not in path_parts:
+                        path_parts.insert(0, bindir)
+                    try:
+                        import ninja as _ninja  # type: ignore
+                        nb = getattr(_ninja, "BIN_DIR", None)
+                        if nb and str(nb) not in path_parts:
+                            path_parts.insert(0, str(nb))
+                    except Exception:
+                        pass
+                    os.environ["PATH"] = ":".join(p for p in path_parts if p)
+                    host, cuda = flags(name, arch, prefix_map())
+                    extra_includes = [str((HERE / src).parent), *rocm_extra_includes()] if is_hip() else []
+                    if extra_includes:
+                        # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
+                        existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
+                        os.environ["CPATH"] = os.pathsep.join([*extra_includes, *(p for p in existing if p not in extra_includes)])
                 try:
                     ext = cpp_extension.load(name=mod, sources=[str(HERE / src)], extra_cflags=host, extra_cuda_cflags=cuda,
                                              build_directory=str(build), verbose=False)
@@ -461,22 +600,64 @@ def load(name: str, arch: tuple | None = None):
                 tmp_st = st.with_name(st.name + f".{os.getpid()}.tmp")
                 tmp_st.write_text(json.dumps(stamp()) + "\n")
                 os.replace(tmp_st, st)
-                _LOADED[name, arch] = ext
+                with _LOAD_LOCK:
+                    _LOADED[name, arch] = ext
                 return ext
             finally:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
+def nvcc_supported_archs() -> set[tuple[int, int]] | None:
+    """Return the set of ``(major, minor)`` sm targets supported by local ``nvcc --list-gpu-code``, or None if unavailable."""
+    if is_hip():
+        return None
+    nvcc: str | None = None
+    try:
+        cand = Path(cuda_home()) / "bin" / ("nvcc.exe" if os.name == "nt" else "nvcc")
+        if cand.is_file():
+            nvcc = str(cand)
+    except RuntimeError:
+        pass
+    if nvcc is None:
+        nvcc = shutil.which("nvcc")
+    if not nvcc:
+        return None
+    try:
+        res = subprocess.run([nvcc, "--list-gpu-code"], capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    found: set[tuple[int, int]] = set()
+    for line in res.stdout.splitlines():
+        m = _SM_RE.fullmatch(line.strip())
+        if m:
+            found.add((int(m.group(1)), int(m.group(2))))
+    return found or None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="prebuild the converter's CUDA extensions")
     ap.add_argument("--arch", default=None,
-                    help="architecture to build (e.g. sm_70, sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, any sm_>=80, or 'all'; "
+                    help="architecture to build (e.g. sm_70, sm_75, sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, any sm_>=80, or 'all'; "
                          "default: the visible card's, sm_80 without one)")
+    ap.add_argument("--only", nargs="+", default=None, help="build only the named kernel extension(s)")
+    ap.add_argument("--jobs", type=int, default=None, help="parallel extension builds (default: up to 4)")
     a = ap.parse_args(argv)
     if a.arch is None:
         archs = [device_arch()]
     elif a.arch == "all":
         archs = list(ARCHS)
+        if not is_hip():
+            supported = nvcc_supported_archs()
+            if supported is not None:
+                skipped = [ar for ar in archs if ar not in supported]
+                archs = [ar for ar in archs if ar in supported]
+                if skipped:
+                    labels = ", ".join(f"sm_{maj}{min_}" for maj, min_ in skipped)
+                    print(f"skipping unsupported nvcc arch(s) for --arch all: {labels}", flush=True)
+                if not archs:
+                    ap.error("no supported CUDA architectures found in nvcc --list-gpu-code")
     else:
         try:
             archs = [parse_arch(a.arch)]
@@ -484,9 +665,12 @@ def main(argv=None):
             ap.error(str(e))
     for arch in archs:
         arch_label = rocm_arch() if is_hip() else f"sm_{arch[0]}{arch[1]}"
-        for n in [*runtime_kernels(), *arch_kernels(arch)]:
+        names = list(a.only) if a.only else [*runtime_kernels(), *arch_kernels(arch)]
+        if len(names) > 1 and (a.jobs is None or int(a.jobs) > 1):
+            prebuild_missing(names, arch, max_workers=a.jobs)
+        for n in names:
             load(n, arch)
-            print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
+            print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {kernel_sha(n)[:16]}",
                   flush=True)
 
 
