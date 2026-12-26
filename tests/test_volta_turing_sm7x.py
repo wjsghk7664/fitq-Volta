@@ -206,6 +206,7 @@ def test_quantize_preflight_accepts_sm70_sm75_and_refuses_pascal(monkeypatch, tm
         "stages": [{"name": "convert"}],
     }
     args = types.SimpleNamespace(device="cuda:0")
+    orig_overwrite = fq_quantize._check_out_overwrite_preflight
     monkeypatch.setattr(hx_header, "source_files_meta", lambda _d: {})
     monkeypatch.setattr(fq_quantize, "_check_out_overwrite_preflight", lambda *_a, **_k: None)
     monkeypatch.setattr(fq_quantize, "_check_thp_advisory", lambda: [])
@@ -286,6 +287,7 @@ def test_r1_compute_dtype_signature_and_mixed_gpu_preflight(monkeypatch, tmp_pat
     model_dir.mkdir()
     (model_dir / "config.json").write_text('{"model_type":"llama"}', encoding="utf-8")
     args = types.SimpleNamespace(device="cuda:0")
+    orig_overwrite = fq_quantize._check_out_overwrite_preflight
     monkeypatch.setattr(hx_header, "source_files_meta", lambda _d: {})
     monkeypatch.setattr(fq_quantize, "_check_out_overwrite_preflight", lambda *_a, **_k: None)
     monkeypatch.setattr(fq_quantize, "_check_thp_advisory", lambda: [])
@@ -310,6 +312,59 @@ def test_r1_compute_dtype_signature_and_mixed_gpu_preflight(monkeypatch, tmp_pat
     pinned = dict(mix_plan)
     fq_quantize._preflight_checks(pinned, args)
     assert pinned["compute_dtype"] == "torch.float16"
+
+    # 5. R2 regressions:
+    # (a) Explicit single-GPU --device cuda:0 on mixed sm_75 + sm_86 host MUST succeed (selects only GPU 0 -> fp16)
+    monkeypatch.delenv("FITQ_COMPUTE_DTYPE", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    single_on_mixed = {
+        "model": str(model_dir),
+        "out": str(tmp_path / "out_single_mixed"),
+        "work": str(tmp_path / "work_single_mixed"),
+        "device": "cuda:0",
+        "gpus": [],
+        "stages": [{"name": "convert"}],
+    }
+    fq_quantize._preflight_checks(single_on_mixed, types.SimpleNamespace(device="cuda:0"))
+    assert single_on_mixed["compute_dtype"] == "torch.float16"
+
+    single_gpu1 = {
+        k: v for k, v in single_on_mixed.items() if k != "compute_dtype"
+    }
+    single_gpu1.update(device="cuda:1", out=str(tmp_path / "out_single_mixed1"))
+    fq_quantize._preflight_checks(single_gpu1, types.SimpleNamespace(device="cuda:1"))
+    assert single_gpu1["compute_dtype"] == "torch.bfloat16"
+
+    # (b) Post-convert resume (convert=done, verify=failed) with existing checkpoint passes overwrite preflight
+    import json
+    out_res = tmp_path / "out_post_convert_resume"
+    work_res = tmp_path / "work_post_convert_resume"
+    out_res.mkdir()
+    work_res.mkdir()
+    (out_res / "fitq_manifest.json").write_text("{}", encoding="utf-8")
+    (out_res / "model.safetensors").write_bytes(b"shard")
+    monkeypatch.setattr(fq_quantize, "_check_out_overwrite_preflight", orig_overwrite)
+    res_plan = {
+        "model": str(model_dir),
+        "out": str(out_res),
+        "work": str(work_res),
+        "device": "cuda:0",
+        "gpus": ["0"],
+        "sizing": {"mode": "bpw", "value": 3.0},
+        "fitq_format": "2.0",
+        "stages": [{"name": "convert"}, {"name": "verify"}],
+    }
+    res_plan["compute_dtype"] = fq_quantize._resolve_plan_compute_dtype(res_plan, device_hint="cuda:0")
+    assert res_plan["compute_dtype"] == "torch.float16"
+    (work_res / "pipeline_state.json").write_text(json.dumps({
+        "format": fq_quantize.PIPELINE_STATE_FORMAT,
+        "signature": fq_quantize.plan_signature(res_plan),
+        "stages": {"convert": {"state": "done", "rc": 0}, "verify": {"state": "failed", "rc": 1}},
+    }), encoding="utf-8")
+    # Fresh plan dict (as built on resume) MUST pass preflight overwrite check without signature mismatch!
+    res_plan_2 = {k: v for k, v in res_plan.items() if k != "compute_dtype"}
+    fq_quantize._preflight_checks(res_plan_2, types.SimpleNamespace(device="cuda:0"))
+    assert res_plan_2["compute_dtype"] == "torch.float16"
 
 
 def test_r1_fp16_guard_overflow_and_long_stream_isolation(monkeypatch):

@@ -392,6 +392,84 @@ def _peek_prebuilt_calib_rows(text_dir: Path) -> tuple[int | None, int | None]:
     return rows, base_rows
 
 
+def _resolve_selected_cuda_gpus(
+    plan: dict,
+    *,
+    stage_dev: str,
+    smi: dict[str, tuple[str, tuple[int, int]]],
+) -> tuple[list[str], bool]:
+    """Return ``(selected_gpu_ids, is_multi_gpu_run)`` for CUDA preflight & compute-dtype resolution.
+
+    Explicit single-device targets (e.g. ``--device cuda:0`` or ``cuda`` with empty ``plan['gpus']``)
+    select ONLY that target GPU (respecting ``CUDA_VISIBLE_DEVICES``) rather than all host GPUs.
+    """
+    all_ids = sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
+    plan_gpus = [str(g) for g in (plan.get("gpus") or []) if str(g).strip()]
+    if plan_gpus:
+        selected = [g for g in plan_gpus if g in smi]
+        return selected, len(plan_gpus) > 1
+
+    cvd = os.environ.get(_visible_devices_var())
+    visible = (
+        [t.strip() for t in cvd.split(",") if t.strip() and t.strip() in smi]
+        if cvd is not None
+        else all_ids
+    )
+    if not visible:
+        return [], False
+
+    dev_low = stage_dev.strip().lower()
+    idx = 0
+    if dev_low.startswith("cuda:"):
+        tail = dev_low.split(":", 1)[1].strip()
+        if tail.isdigit():
+            idx = int(tail)
+            if cvd is None and tail in smi:
+                return [tail], False
+    if 0 <= idx < len(visible):
+        return [visible[idx]], False
+    return [visible[0]], False
+
+
+def _resolve_plan_compute_dtype(
+    plan: dict,
+    *,
+    device_hint: str | None = None,
+    smi: dict[str, tuple[str, tuple[int, int]]] | None = None,
+) -> str | None:
+    """Resolve effective compute dtype string for CUDA conversion/hout/sensitivity plans."""
+    from fitq.convert.runtime.compat import default_compute_dtype
+
+    raw_dtype_env = os.environ.get("FITQ_COMPUTE_DTYPE", "auto").strip().lower()
+    if raw_dtype_env not in ("", "auto", "bf16", "bfloat16", "fp16", "float16", "half", "fp32", "float32", "float"):
+        raise QuantizeError(
+            f"preflight failed: unsupported FITQ_COMPUTE_DTYPE={raw_dtype_env!r}; expected auto, bf16, fp16, or fp32"
+        )
+
+    stage_dev = str(plan.get("device") or device_hint or "auto").strip().lower()
+    if stage_dev == "auto":
+        stage_dev = detect_best_device()
+    needs_cuda = (bool(plan.get("gpus")) or stage_dev.startswith("cuda")) and any(
+        s["name"] in ("convert", "hout", "sensitivity") for s in (plan.get("stages") or [])
+    )
+    if not needs_cuda or stage_dev == "cpu" or stage_dev.startswith("mps"):
+        return None
+    if raw_dtype_env in ("bf16", "bfloat16"):
+        return "torch.bfloat16"
+    if raw_dtype_env in ("fp16", "float16", "half"):
+        return "torch.float16"
+    if raw_dtype_env in ("fp32", "float32", "float"):
+        return "torch.float32"
+
+    smi_map = _query_nvidia_smi_gpus() if smi is None else smi
+    if smi_map:
+        selected, _ = _resolve_selected_cuda_gpus(plan, stage_dev=stage_dev, smi=smi_map)
+        if selected:
+            maj = smi_map[selected[0]][1][0]
+            return "torch.float16" if maj < 8 else "torch.bfloat16"
+    return str(default_compute_dtype(stage_dev))
+
+
 def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
     """Fast upfront checks before multi-hour sensitivity/H_out stages (zero CUDA init in parent)."""
     from fitq.format import header as hx_header
@@ -425,6 +503,20 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
     except hx_header.HxFormatError as e:
         raise QuantizeError(f"preflight failed: {e}") from None
 
+    stage_dev = str(plan.get("device") or getattr(a, "device", "auto") or "auto").strip().lower()
+    if stage_dev == "auto":
+        stage_dev = detect_best_device()
+    needs_cuda = (bool(plan.get("gpus")) or stage_dev.startswith("cuda")) and any(
+        s["name"] in ("convert", "hout", "sensitivity") for s in (plan.get("stages") or [])
+    )
+    smi: dict[str, tuple[str, tuple[int, int]]] = {}
+    if needs_cuda and stage_dev != "cpu" and not stage_dev.startswith("mps"):
+        smi = _query_nvidia_smi_gpus()
+        if "compute_dtype" not in plan:
+            eff_cdtype = _resolve_plan_compute_dtype(plan, device_hint=stage_dev, smi=smi)
+            if eff_cdtype is not None:
+                plan["compute_dtype"] = eff_cdtype
+
     try:
         _check_out_overwrite_preflight(plan, plan_signature_fn=plan_signature)
     except RuntimeError as e:
@@ -433,22 +525,10 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
     for _w in _check_thp_advisory():
         print(f"fitq preflight: {_w}", file=sys.stderr)
 
-    stage_dev = str(plan.get("device") or getattr(a, "device", "auto") or "auto").strip().lower()
-    if stage_dev == "auto":
-        stage_dev = detect_best_device()
-    needs_cuda = (bool(plan.get("gpus")) or stage_dev.startswith("cuda")) and any(
-        s["name"] in ("convert", "hout", "sensitivity") for s in (plan.get("stages") or [])
-    )
     if not needs_cuda or stage_dev == "cpu" or stage_dev.startswith("mps"):
         return
 
-    gpus = [str(g) for g in (plan.get("gpus") or [])]
-    if not gpus:
-        cvd = os.environ.get(_visible_devices_var())
-        if cvd is not None:
-            gpus = [t.strip() for t in cvd.split(",") if t.strip()]
     from fitq.convert.runtime import build as cuda_build
-    from fitq.convert.runtime.compat import default_compute_dtype
 
     raw_dtype_env = os.environ.get("FITQ_COMPUTE_DTYPE", "auto").strip().lower()
     if raw_dtype_env not in ("", "auto", "bf16", "bfloat16", "fp16", "float16", "half", "fp32", "float32", "float"):
@@ -456,10 +536,9 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
             f"preflight failed: unsupported FITQ_COMPUTE_DTYPE={raw_dtype_env!r}; expected auto, bf16, fp16, or fp32"
         )
 
-    smi = _query_nvidia_smi_gpus()
     selected_arch: tuple[int, int] | None = None
     if smi:
-        selected = [g for g in gpus if g in smi] if gpus else sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
+        selected, is_multi_gpu = _resolve_selected_cuda_gpus(plan, stage_dev=stage_dev, smi=smi)
         selected_ccs: list[tuple[int, int]] = []
         for gid in selected:
             _, (maj, minr) = smi[gid]
@@ -471,7 +550,7 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
             selected_ccs.append((maj, minr))
         if selected:
             selected_arch = smi[selected[0]][1]
-            if len(selected_ccs) > 1 and raw_dtype_env in ("", "auto"):
+            if is_multi_gpu and len(selected_ccs) > 1 and raw_dtype_env in ("", "auto"):
                 has_sm7x = any(c[0] < 8 for c in selected_ccs)
                 has_sm8x = any(c[0] >= 8 for c in selected_ccs)
                 if has_sm7x and has_sm8x:
@@ -480,16 +559,6 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
                         "incompatible default compute dtypes (float16 vs bfloat16); set FITQ_COMPUTE_DTYPE=fp16 "
                         "or FITQ_COMPUTE_DTYPE=fp32, or restrict --gpus to homogeneous architectures"
                     )
-            if raw_dtype_env in ("bf16", "bfloat16"):
-                plan["compute_dtype"] = "torch.bfloat16"
-            elif raw_dtype_env in ("fp16", "float16", "half"):
-                plan["compute_dtype"] = "torch.float16"
-            elif raw_dtype_env in ("fp32", "float32", "float"):
-                plan["compute_dtype"] = "torch.float32"
-            else:
-                plan["compute_dtype"] = "torch.float16" if selected_arch[0] < 8 else "torch.bfloat16"
-    elif "compute_dtype" not in plan:
-        plan["compute_dtype"] = str(default_compute_dtype(stage_dev))
 
     try:
         plan["toolchain"] = _check_cuda_preflight(plan=plan, selected_arch=selected_arch)
@@ -1414,6 +1483,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "calib_sources_sha256": calib_sources_sha256,
         "stages": stages,
     }
+    eff_cdtype = _resolve_plan_compute_dtype(plan, device_hint=stage_device)
+    if eff_cdtype is not None:
+        plan["compute_dtype"] = eff_cdtype
     if auto_map_summary is not None:
         plan["auto_width_map"] = auto_map_summary
 
