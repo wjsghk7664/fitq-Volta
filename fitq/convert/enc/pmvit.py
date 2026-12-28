@@ -71,8 +71,21 @@ def _load_enc(name: str, dev: torch.device | None = None):
     if _use_metal_backend(dev):
         return _metal.load_metal(name)
     if dev is not None and dev.type == "cuda":
-        with torch.cuda.device(dev):
+        ctx = torch.cuda.device(dev)
+        try:
+            ctx.__enter__()
+        except (AssertionError, RuntimeError) as exc:
+            msg = str(exc)
+            if any(
+                tok in msg
+                for tok in ("without CUDA", "not compiled with CUDA", "No CUDA GPUs", "No HIP GPUs")
+            ):
+                return load(name)
+            raise
+        try:
             return load(name)
+        finally:
+            ctx.__exit__(None, None, None)
     return load(name)
 
 

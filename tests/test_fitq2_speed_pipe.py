@@ -373,12 +373,15 @@ def test_moe_dshards_policy_and_nonblocking_partsaver(tmp_path: Path, monkeypatc
         saver.close()
 
 
-def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path):
+def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path, monkeypatch):
     """CPU-capable end-to-end 4-layer MoE conversion (plain8) with MoE dshards + window=3 +
     non-blocking AsyncPartSaver proves 0-bit exact weights_sha256 parity and deterministic 0..3 commit."""
     model_dir = _make_moe_fixture(tmp_path / "model_cpu", n_layers=4, D=128, I=64, E=16, top_k=4, V=128)
     ids = torch.randint(0, 128, (4, 16), generator=torch.Generator().manual_seed(127), dtype=torch.int64)
     calib_dir = _make_calib_dir(tmp_path / "calib_cpu", ids)
+    prev_threads = torch.get_num_threads()
+    for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        monkeypatch.setenv(k, "1")
 
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
@@ -387,35 +390,42 @@ def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path):
             "--role-code", "attn=plain8", "--role-code", "mlp=plain8",
             "--role-code", "shared=plain8", "--role-code", "experts=plain8",
             "--head", "int8row", "--mtp", "omit", "--tap-chunk", "8",
-            "--calib-bs", "2", "--write-procs", "1", "--device", "cpu",
+            "--calib-bs", "2", "--threads", "1", "--write-procs", "1", "--device", "cpu",
             "--out", str(out_d), "--work", str(work_d),
         ]
         return av + list(extra or [])
 
-    out_1g, work_1g = tmp_path / "out_1g_cpu", tmp_path / "work_1g_cpu"
-    driver.main(_argv(out_1g, work_1g))
-    assert verify_target(out_1g)["ok"] is True
-    dig_1g, blobs_1g = _logical_fitq_digest(out_1g)
+    try:
+        out_1g, work_1g = tmp_path / "out_1g_cpu", tmp_path / "work_1g_cpu"
+        driver.main(_argv(out_1g, work_1g))
+        assert verify_target(out_1g)["ok"] is True
+        dig_1g, blobs_1g = _logical_fitq_digest(out_1g)
 
-    out_c, work_c = tmp_path / "out_c_cpu", tmp_path / "work_c_cpu"
-    lead_log, _ = _spawn_lead_and_worker(
-        _argv(out_c, work_c, ["--defer-work-cleanup"]),
-        work_c,
-        extra_env={
-            "FITQ_MOE_PIPE": "1",
-            "FITQ_MOE_PIPE_WINDOW": "3",
-            "FITQ_MOE_DENSE_SHARDS": "1",
-            "FITQ_MOE_DENSE_SHARD_MIN_NUMEL": "0",
-        },
-    )
-    assert "moe cross-layer pipeline: on (window=3, extra_inflight=2, reason=auto_k2)" in lead_log, lead_log
-    assert "dense shards)" in lead_log, f"expected MoE dense shards assembly in lead log:\n{lead_log}"
-    assembled = [int(m) for m in re.findall(r"layer (\d+): expert parts assembled", lead_log)]
-    assert assembled == [0, 1, 2, 3], f"non-deterministic commit order: {assembled}"
-    assert verify_target(out_c)["ok"] is True
-    dig_c, blobs_c = _logical_fitq_digest(out_c)
-    assert dig_c == dig_1g
-    assert blobs_c == blobs_1g
+        out_c, work_c = tmp_path / "out_c_cpu", tmp_path / "work_c_cpu"
+        lead_log, _ = _spawn_lead_and_worker(
+            _argv(out_c, work_c, ["--defer-work-cleanup"]),
+            work_c,
+            extra_env={
+                "FITQ_MOE_PIPE": "1",
+                "FITQ_MOE_PIPE_WINDOW": "3",
+                "FITQ_MOE_DENSE_SHARDS": "1",
+                "FITQ_MOE_DENSE_SHARD_MIN_NUMEL": "0",
+                "OMP_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "NUMEXPR_NUM_THREADS": "1",
+            },
+        )
+        assert "moe cross-layer pipeline: on (window=3, extra_inflight=2, reason=auto_k2)" in lead_log, lead_log
+        assert "dense shards)" in lead_log, f"expected MoE dense shards assembly in lead log:\n{lead_log}"
+        assembled = [int(m) for m in re.findall(r"layer (\d+): expert parts assembled", lead_log)]
+        assert assembled == [0, 1, 2, 3], f"non-deterministic commit order: {assembled}"
+        assert verify_target(out_c)["ok"] is True
+        dig_c, blobs_c = _logical_fitq_digest(out_c)
+        assert dig_c == dig_1g
+        assert blobs_c == blobs_1g
+    finally:
+        torch.set_num_threads(prev_threads)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FITQ 2.0 trellis encoder requires CUDA")

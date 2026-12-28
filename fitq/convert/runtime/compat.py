@@ -641,7 +641,7 @@ def mem_get_info(dev=None) -> tuple[int, int]:
             free = min(free, card_free)
     try:
         frac = float(torch.cuda.get_per_process_memory_fraction(d))
-    except (AttributeError, RuntimeError, TypeError):
+    except (AssertionError, AttributeError, RuntimeError, TypeError):
         frac = 1.0
     if not (0.0 < frac < 1.0):
         return int(free), int(total)
